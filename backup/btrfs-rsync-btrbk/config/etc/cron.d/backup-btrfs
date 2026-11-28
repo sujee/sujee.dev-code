@@ -1,0 +1,18 @@
+# /etc/cron.d/backup-btrfs
+#
+# One line per set. Each run = rsync into <set>/latest + one btrbk snapshot.
+# Daily / weekly / monthly / yearly rotation is done by btrbk (see /etc/btrbk/btrbk.conf),
+# so there is only ONE job per set.
+#
+# Pause while working on the disk:  sudo mv /etc/cron.d/backup-btrfs /etc/cron.d/backup-btrfs.disabled
+# (cron ignores files with a '.' in the name)
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# m   h          dom mon dow  user  command
+10    *          *   *   *    root  /usr/local/bin/backup-btrfs.sh home
+30    */4        *   *   *    root  /usr/local/bin/backup-btrfs.sh dropbox
+
+# Monthly: btrfs scrub = re-read every block on the disk and check its checksum.
+# Runs at idle I/O priority (-c 3); takes hours on a multi-TB USB disk.
+0     2          1   *   *    root  btrfs scrub start -B -c 3 /mnt/backup/ >>/var/log/btrfs-scrub.log 2>&1; btrfs scrub status /mnt/backup/ >>/var/log/btrfs-scrub.log 2>&1

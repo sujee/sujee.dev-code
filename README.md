@@ -8,7 +8,7 @@ Examples are grouped by topic. Each one lives in its own folder, has a README ex
 
 | Topic | Example | Blog post |
 |-------|---------|-----------|
-| _coming soon_ | | |
+| backup | [btrfs-rsync-btrbk](backup/btrfs-rsync-btrbk/): versioned backups with rsync, btrfs snapshots and btrbk retention (rsnapshot replacement) | TODO: link |
 
 ## Conventions
 

@@ -1,0 +1,5 @@
+# rsync exclude patterns, one per line
+.cache/
+node_modules/
+Dropbox/
+*.tmp

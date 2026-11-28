@@ -1,0 +1,3 @@
+# LUKS-encrypted USB disk, btrfs inside, zstd compression.
+# nofail: boot doesn't hang when the disk isn't plugged in / unlocked.
+/dev/mapper/luks-<uuid>   /mnt/backup-disk1   btrfs   noatime,nosuid,nodev,nofail,compress=zstd   0 0
