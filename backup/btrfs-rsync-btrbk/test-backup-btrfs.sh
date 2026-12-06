@@ -112,6 +112,9 @@ if [ -f "$STATUS" ]; then
   check "status shows the set's size"      sh -c "bash '$T/status.sh' | grep -q 'size: *total'"
   check "status script runs"               bash "$T/status.sh"
   check "status lists the snapshots"       sh -c "bash '$T/status.sh' | grep -q '$(snaps | wc -l) snapshots'"
+  btrfs quota enable "$T/mnt" && btrfs quota rescan -w "$T/mnt" >/dev/null 2>&1
+  check "status -s shows total + excl (quotas)" sh -c "bash '$T/status.sh' -s | grep -Eq 'total +[0-9.]+[KMG]?i?B +excl +[0-9.]+[KMG]?i?B'"
+  check "status (no -s) shows sizes as root"   sh -c "bash '$T/status.sh' | grep -Eq 'total +[0-9.]+[KMG]?i?B +excl'"
 fi
 
 echo
