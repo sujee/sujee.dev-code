@@ -9,6 +9,7 @@ Examples are grouped by topic. Each one lives in its own folder, has a README ex
 | Topic | Example | Blog post |
 |-------|---------|-----------|
 | backup | [btrfs-rsync-btrbk](backup/btrfs-rsync-btrbk/): versioned backups with rsync, btrfs snapshots and btrbk retention (rsnapshot replacement) | TODO: link |
+| monitoring | [iotree](monitoring/iotree/): live hierarchical disk I/O in the terminal, with per-device graphs and free space | TODO: link |
 
 ## Conventions
 
