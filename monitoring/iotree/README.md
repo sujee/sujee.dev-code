@@ -1,10 +1,14 @@
 # iotree: live hierarchical disk I/O in the terminal
 
-A single-file Python script (standard library only) that shows disk I/O as a tree of devices
-(disk -> partition -> LVM / loop), with per-device read/write history graphs, meters, free space
-and a usage bar.
+A single-file Python script (standard library only) that shows disk I/O as a tree of devices (disk -> partition -> LVM / loop), with per-device read/write history graphs, meters, free space and a usage bar.
 
-Blog post: TODO: link once published
+[![iotree screenshot: per-device read/write meters, utilization and history graphs (click for full size)](iotree-screenshot.png)](iotree-screenshot.png)
+
+**Demo video (13 s):**
+
+<https://youtu.be/pgpZ6dXA4zg>
+
+[![Watch the iotree demo on YouTube: per-device read/write meters, utilization and history graphs](iotree-demo-thumb.png)](https://youtu.be/pgpZ6dXA4zg)
 
 ## Run
 
