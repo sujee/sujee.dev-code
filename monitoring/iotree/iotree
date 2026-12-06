@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""iotree: live hierarchical disk I/O. Per-device read/write history graphs, meters, free space + usage bar, optional detail graph.
+Keys: up/down (j/k) select, s per-device graphs, b meters, g big detail graph, +/- interval, l loop devs, q quit.
+Flags: iotree [interval] [--no-spark] [--no-bars] [--graph]"""
+import curses, json, subprocess, sys, time
+from collections import deque
+
+EIGHTHS = " ▏▎▍▌▋▊▉"
+VBLOCKS = " ▁▂▃▄▅▆▇█"
+BW = 12
+HIST = 1000
+MIN_GW = 14
+SIZEW = 47 + 7 + BW + 6   # device/type/size + free + used bar + used%
+
+PAL256 = {
+    'util':  [46, 82, 118, 154, 190, 226, 220, 214, 208, 202, 196, 196],
+    'read':  [51, 45, 39, 33, 33, 27, 27, 63],
+    'write': [219, 213, 207, 201, 165, 165, 129, 93],
+    'track': [238],
+    'used':  [34, 70, 106, 142, 178, 214, 208, 202, 196, 160],
+}
+PAL8 = {
+    'util':  [curses.COLOR_GREEN]*5 + [curses.COLOR_YELLOW]*4 + [curses.COLOR_RED]*3,
+    'read':  [curses.COLOR_CYAN]*8,
+    'write': [curses.COLOR_MAGENTA]*8,
+    'track': [curses.COLOR_BLACK],
+    'used':  [curses.COLOR_GREEN]*6 + [curses.COLOR_YELLOW]*2 + [curses.COLOR_RED]*2,
+}
+pairs = {}
+
+def init_colors():
+    pal = PAL256 if curses.COLORS >= 256 else PAL8
+    n = 1
+    for name, cols in pal.items():
+        for i, c in enumerate(cols):
+            curses.init_pair(n, c, -1)
+            pairs[(name, i)] = curses.color_pair(n)
+            n += 1
+    pairs['len'] = {k: len(v) for k, v in pal.items()}
+
+def color(name, cell, width):
+    L = pairs['len'][name]
+    return pairs[(name, min(L-1, int(cell / max(1, width) * L)))]
+
+def put(scr, y, x, text, attr=0):
+    h, w = scr.getmaxyx()
+    if y < 0 or y >= h or x >= w - 1: return
+    try: scr.addnstr(y, x, text, w - 1 - x, attr)
+    except curses.error: pass
+
+def meter(scr, y, x, frac, name, idle, solid=False):
+    """Horizontal bar; gradient by position, or (solid) one colour by fill level."""
+    frac = max(0.0, min(1.0, frac))
+    total = frac * BW
+    dim = curses.A_DIM if idle else 0
+    for i in range(BW):
+        fill = total - i
+        c = color(name, frac * (BW - 1), BW) if solid else color(name, i, BW)
+        if fill >= 1:     ch, attr = "█", c | dim
+        elif fill >= 1/8: ch, attr = EIGHTHS[int(fill*8)], c | dim
+        else:             ch, attr = "▁", pairs[('track', 0)]
+        put(scr, y, x + i, ch, attr)
+
+def timeline(scr, y, x, samples, idx, name, speak, width):
+    """One-line history graph (8 levels) of samples[...][idx]; newest on the right."""
+    vals = list(samples)[-width:]
+    pad = width - len(vals)
+    for i in range(width):
+        if i < pad:
+            put(scr, y, x + i, "▁", pairs[('track', 0)]); continue
+        v = vals[i - pad][idx]
+        if v < 0.05:
+            put(scr, y, x + i, "▁", pairs[('track', 0)]); continue
+        lvl = max(1, min(8, int(round(v / speak * 8))))
+        put(scr, y, x + i, VBLOCKS[lvl], color(name, lvl - 1, 8))
+
+def graph(scr, y0, x0, gh, cols, series, name, title, peak):
+    """Tall vertical-bar timeline (detail view)."""
+    put(scr, y0, x0, title, curses.A_BOLD)
+    vals = list(series)[-cols:]
+    pad = cols - len(vals)
+    for row in range(gh):
+        y = y0 + gh - row
+        lab = f"{peak:>7.0f} " if row == gh-1 else (f"{0:>7} " if row == 0 else " "*8)
+        put(scr, y, x0, lab, curses.A_DIM)
+        for c, v in enumerate(vals):
+            e = v / peak * gh * 8 - row * 8
+            ch = "█" if e >= 8 else (VBLOCKS[int(e)] if e >= 1 else " ")
+            if ch != " ":
+                put(scr, y, x0 + 8 + pad + c, ch, color(name, row, gh))
+            elif row == 0:
+                put(scr, y, x0 + 8 + pad + c, "▁", pairs[('track', 0)])
+        if row == 0:
+            for c in range(pad):
+                put(scr, y, x0 + 8 + c, "▁", pairs[('track', 0)])
+
+def stats():
+    d = {}
+    with open('/proc/diskstats') as fh:
+        for l in fh:
+            f = l.split()
+            d[f[2]] = (int(f[5]), int(f[9]), int(f[12]))
+    return d
+
+def tree():
+    out = subprocess.check_output(['lsblk', '-J', '-o', 'NAME,KNAME,TYPE,SIZE,MOUNTPOINT,FSAVAIL,FSUSE%'], stderr=subprocess.DEVNULL)
+    return json.loads(out)['blockdevices']
+
+def walk(nodes, a, b, dt, depth, rows, show_loop):
+    for n in nodes:
+        if n['type'] == 'loop' and not show_loop:
+            continue
+        k = n['kname']
+        if k in a and k in b:
+            r = (b[k][0]-a[k][0])*512/dt/1e6
+            w = (b[k][1]-a[k][1])*512/dt/1e6
+            u = max(0, min(100, (b[k][2]-a[k][2])/dt/10))
+        else:
+            r = w = u = 0
+        rows.append((depth, n, r, w, u))
+        walk(n.get('children', []), a, b, dt, depth+1, rows, show_loop)
+
+def main(scr):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    init_colors()
+    args = [x for x in sys.argv[1:] if not x.startswith('--')]
+    iv = float(args[0]) if args else 1.0
+    show_loop = False
+    show_meters = '--no-bars' not in sys.argv
+    show_spark = '--no-spark' not in sys.argv
+    show_graph = '--graph' in sys.argv
+    hist = {}
+    sel_k = None
+    a = stats(); t0 = time.time()
+    rows = []; last = 0
+    while True:
+        scr.timeout(100)
+        ch = scr.getch()
+        if ch in (ord('q'), 27): return
+        if ch == ord('+'): iv = min(10, iv + 0.5)
+        if ch == ord('-'): iv = max(0.5, iv - 0.5)
+        if ch == ord('l'): show_loop = not show_loop
+        if ch == ord('b'): show_meters = not show_meters
+        if ch == ord('s'): show_spark = not show_spark
+        if ch == ord('g'): show_graph = not show_graph
+        keys = [r[1]['kname'] for r in rows]
+        if keys:
+            si = keys.index(sel_k) if sel_k in keys else 0
+            if ch in (curses.KEY_UP, ord('k')):   si = max(0, si - 1)
+            if ch in (curses.KEY_DOWN, ord('j')): si = min(len(keys) - 1, si + 1)
+            sel_k = keys[si]
+        now = time.time()
+        if now - last >= iv:
+            b = stats(); dt = now - t0
+            rows = []
+            try: walk(tree(), a, b, dt, 0, rows, show_loop)
+            except Exception: pass
+            for _, n, r, wr, u in rows:
+                hist.setdefault(n['kname'], deque(maxlen=HIST)).append((r, wr))
+            a, t0, last = b, now, now
+        h, w = scr.getmaxyx()
+        scr.erase()
+        peak = max([100.0] + [max(r, wr) for _, _, r, wr, _ in rows])
+
+        # layout: per-device graphs take priority; meters auto-hide when the window is too narrow
+        need = SIZEW + 10 + 12 + 6 + 3 * BW + 2 + 2 + MIN_GW + 1
+        meters = show_meters and not (show_spark and w < need)
+        fixed = SIZEW + 10 + 12 + 6 + (3 * BW if meters else 0)
+        gx = fixed + 2
+        GW = w - 1 - gx - 2          # minus 2-char R/W label
+        graphs = show_spark and GW >= MIN_GW
+        lh = 2 if graphs else 1      # lines per device
+        keys = [r[1]['kname'] for r in rows]
+        si = keys.index(sel_k) if sel_k in keys else 0
+
+        gh = 0
+        if show_graph and h >= 26:
+            gh = 4
+        reserve = (2*gh + 4) if gh else 0
+        list_lines = h - 2 - reserve
+        if gh and list_lines < lh * 3:
+            gh = 0; reserve = 0; list_lines = h - 2
+        vis = max(1, list_lines // lh)
+        off = max(0, si - vis + 1)
+
+        # shared scale for per-device graphs
+        speak = 10.0
+        if graphs:
+            for r in rows:
+                hh = hist.get(r[1]['kname'])
+                if hh:
+                    speak = max(speak, max(max(v) for v in list(hh)[-GW:]))
+
+        m = ' ' * BW if meters else ''
+        sp = ' ' if meters else ''
+        hdr = (f"{'DEVICE':<34}{'TYPE':<6}{'SIZE':>6} {'FREE':>6} {'USED':<{BW}} {'':>4} {'READ MB/s':>9} {m}"
+               f"{sp}{'WRITE MB/s':>10} {m}{sp}{'UTIL':>5} {m}")
+        hdr += f"  {'HISTORY (R/W, scale 0-%d MB/s)' % speak}" if graphs else "  MOUNT"
+        put(scr, 0, 0, hdr.ljust(w), curses.A_REVERSE)
+
+        for i, (d, n, r, wr, u) in enumerate(rows[off:off+vis]):
+            y = 1 + i * lh
+            selected = (n['kname'] == sel_k)
+            idle = r == 0 and wr == 0 and u < 1
+            base = curses.A_DIM if idle else 0
+            if d == 0 or selected: base |= curses.A_BOLD
+            name = ('▶' if selected else ' ') + ('  '*d + n['name'])[:32]
+            mp = n.get('mountpoint') or ''
+            x = 0
+            put(scr, y, x, f"{name:<34}{n['type']:<6}{n['size']:>6} ", base); x += 47
+            free, pct = n.get('fsavail'), (n.get('fsuse%') or '').rstrip('%')
+            if free is not None and pct.isdigit():
+                p = int(pct)
+                put(scr, y, x, f"{free:>6} ", base); x += 7
+                meter(scr, y, x, p/100, 'used', False, solid=True); x += BW
+                put(scr, y, x, f" {p:>3}% ", color('used', p/100*(BW-1), BW) | curses.A_BOLD); x += 6
+            else:
+                put(scr, y, x, f"{'-':>6} ", curses.A_DIM); x += 7 + BW + 6
+            put(scr, y, x, f"{r:>9.1f} ", base); x += 10
+            if meters: meter(scr, y, x, r/peak, 'read', idle); x += BW
+            put(scr, y, x, f" {wr:>10.1f} ", base); x += 12
+            if meters: meter(scr, y, x, wr/peak, 'write', idle); x += BW
+            put(scr, y, x, f" {u:>4.0f}% ", base); x += 6
+            if meters: meter(scr, y, x, u/100, 'util', idle); x += BW
+            if graphs:
+                hh = hist.get(n['kname'], [])
+                put(scr, y, gx, "R ", pairs[('read', 2)] | curses.A_BOLD)
+                timeline(scr, y, gx + 2, hh, 0, 'read', speak, GW)
+                if mp:
+                    put(scr, y + 1, 3 + 2*d, "↳ " + mp, curses.A_DIM)
+                put(scr, y + 1, gx, "W ", pairs[('write', 2)] | curses.A_BOLD)
+                timeline(scr, y + 1, gx + 2, hh, 1, 'write', speak, GW)
+            else:
+                put(scr, y, x, f"  {mp}", base)
+
+        if gh and sel_k in hist:
+            cols = max(10, w - 10)
+            data = hist[sel_k]
+            win = list(data)[-cols:]
+            gpeak = max([10.0] + [max(v) for v in win])
+            span = min(len(data), cols) * iv
+            top = h - 1 - (2*gh + 3)
+            lbl = next((r[1]['name'] for r in rows if r[1]['kname'] == sel_k), sel_k)
+            graph(scr, top, 0, gh, cols, [v[0] for v in data], 'read',
+                  f"{lbl}  READ MB/s   (scale 0-{gpeak:.0f}, last {span:.0f}s)", gpeak)
+            graph(scr, top + gh + 2, 0, gh, cols, [v[1] for v in data], 'write',
+                  f"{lbl}  WRITE MB/s", gpeak)
+
+        onoff = lambda v: 'on' if v else 'off'
+        foot = (f" {iv:.1f}s | ↑/↓ select | s graphs:{'too narrow' if show_spark and not graphs else onoff(graphs)} | b bars:{'auto-off' if show_meters and not meters else onoff(meters)} "
+                f"| g detail:{onoff(show_graph)} | l loops:{onoff(show_loop)} | +/- interval | q quit ")
+        put(scr, h-1, 0, foot.ljust(w-1), curses.A_REVERSE)
+        scr.refresh()
+
+if __name__ == '__main__':
+    try: curses.wrapper(main)
+    except KeyboardInterrupt: pass
