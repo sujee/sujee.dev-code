@@ -143,6 +143,21 @@ backup-btrfs-status.sh
 sudo cp config/etc/cron.d/backup-btrfs /etc/cron.d/
 ```
 
+### 7. Turn on quotas (optional: instant per-snapshot sizes)
+
+Despite the name, btrfs "quotas" here **limit nothing**. They make btrfs keep a running count
+of the space each subvolume and snapshot uses, so `sudo backup-btrfs-status.sh` can show every
+snapshot's size instantly. Without them, sizes need a slow walk over every file (`-s`).
+
+```bash
+sudo btrfs quota enable /mnt/backup/
+sudo btrfs quota rescan -s /mnt/backup/    # "no rescan operation in progress" = counting finished
+```
+
+Costs a little extra bookkeeping per write and per snapshot deletion (unnoticeable on a backup
+disk). While a rescan runs the numbers are wrong; the status script notices and skips them.
+Quotas belong to the filesystem: do this once per backup disk.
+
 ## Checking status
 
 `backup-btrfs-status.sh` is read-only. It shows the active disk, free space, whether cron is
@@ -151,10 +166,14 @@ run copied (from rsync's totals, logged by `backup-btrfs.sh`), the last error, a
 snapshot with a readable date and age.
 
 ```bash
-backup-btrfs-status.sh                 # all sets
+backup-btrfs-status.sh                 # all sets, newest 5 snapshots each
 backup-btrfs-status.sh home            # one set
-sudo backup-btrfs-status.sh -s home    # + "excl": space each snapshot holds on its own (slow)
+backup-btrfs-status.sh -a              # every snapshot
+sudo backup-btrfs-status.sh            # + per-snapshot "total" and "excl" sizes (needs quotas, step 7)
+sudo backup-btrfs-status.sh -s         # no quotas: slow per-file "excl" count instead
 ```
+
+`excl` is the space only that snapshot holds (what deleting it frees); `total` is everything in it.
 
 Output from a demo run on a 1 GB test image (paths shortened to `<demo>`). Between the two
 snapshots one file changed and one was deleted, so the older snapshot holds 40 KiB that
@@ -176,8 +195,9 @@ Backup disk: <demo>/backup -> <demo>/backup-disk1
     2026-11-27_18-22   Fri     0m ago   excl 0.00B
 ```
 
-While a set is copying, it also shows `RUNNING now, copied so far: <size>` (from `du` on
-`latest/`, capped at 60 seconds).
+While a set is copying, it also shows `RUNNING now, written: <size> since <time>` with the
+current MB/s, taken from growth of used space on the backup disk (instant; with several sets
+running at once it reports the total for all of them).
 
 ## Everyday use
 
