@@ -1,14 +1,39 @@
 #!/usr/bin/env python3
 """iotree: live hierarchical disk I/O. Per-device read/write history graphs, meters, free space + usage bar, optional detail graph.
-Keys: up/down (j/k) select, s per-device graphs, b meters, g big detail graph, +/- interval, l loop devs, q quit.
-Flags: iotree [interval] [--no-spark] [--no-bars] [--graph]"""
-import curses, json, subprocess, sys, time
+Keys: up/down (j/k) select, s per-device graphs, b meters, a cycle glyphs (safe/full/density/ascii), g big detail graph, i hide inactive devices, +/- interval, l loop devs, q quit.
+Flags: iotree [interval] [--no-spark] [--no-bars] [--graph] [--hide-inactive] [--full] [--density] [--ascii] [--glyph-test]
+Platforms: Linux (/proc/diskstats, lsblk) and macOS (IOKit counters, diskutil)."""
+import curses, ctypes, json, os, plistlib, subprocess, sys, time
 from collections import deque
 
-EIGHTHS = " ▏▎▍▌▋▊▉"
-VBLOCKS = " ▁▂▃▄▅▆▇█"
+# Glyph sets. Some terminal fonts only have the half/full blocks (▄ █ ▌) and draw the eighth
+# blocks (▁▂▃▅▆▇, ▉▊▋▍▎▏) as diamonds. 'full' is the pretty 8-level height ramp; 'safe' keeps
+# height bars using only ▄/█/▌; 'density' uses the left blocks; 'ascii' always works.
+# Key 'a' cycles full -> safe -> density -> ascii.
+GLYPHS_FULL    = {'v': " .▂▃▄▅▆▇█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ "}
+GLYPHS_SAFE    = {'v': " ▄▄▄▄████", 'h': " ▌▌▌▌▌▌▌", 'full': "█", 'sel': "▶", 'mount': "↳ "}
+GLYPHS_DENSITY = {'v': " ▏▎▍▌▋▊▉█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ "}
+GLYPHS_ASCII   = {'v': " .:-=+*#@", 'h': " .:-=+*#", 'full': "#", 'sel': ">", 'mount': "\\ "}
+GLYPH_MODES = [('safe', GLYPHS_SAFE), ('full', GLYPHS_FULL), ('density', GLYPHS_DENSITY), ('ascii', GLYPHS_ASCII)]
+GLYPHS = GLYPHS_SAFE
+glyph_mode = 0
+
+def set_glyphs(mode):
+    global GLYPHS, glyph_mode
+    glyph_mode = mode % len(GLYPH_MODES)
+    GLYPHS = GLYPH_MODES[glyph_mode][1]
+
+def glyph_test():
+    """Print the Block Elements so a user can spot which glyphs their terminal font lacks."""
+    chars = "▀▁▂▃▄▅▆▇█▉▊▋▌▍▎▏▐░▒▓▔▕"
+    print("Block Elements coverage (U+2580-U+2595):")
+    for ch in chars:
+        print(f"  U+{ord(ch):04X}  {ch * 8}  {ch}")
+    print("\nA diamond or empty box means your font lacks that glyph.")
+    print("Fonts with full coverage include Menlo, SF Mono, JetBrains Mono, Fira Code, Hack, DejaVu Sans Mono.")
 BW = 12
 HIST = 1000
+IDLE_AFTER = 10             # seconds without I/O before a device counts as inactive
 MIN_GW = 14
 SIZEW = 47 + 7 + BW + 6   # device/type/size + free + used bar + used%
 
@@ -16,14 +41,12 @@ PAL256 = {
     'util':  [46, 82, 118, 154, 190, 226, 220, 214, 208, 202, 196, 196],
     'read':  [51, 45, 39, 33, 33, 27, 27, 63],
     'write': [219, 213, 207, 201, 165, 165, 129, 93],
-    'track': [238],
     'used':  [34, 70, 106, 142, 178, 214, 208, 202, 196, 160],
 }
 PAL8 = {
     'util':  [curses.COLOR_GREEN]*5 + [curses.COLOR_YELLOW]*4 + [curses.COLOR_RED]*3,
     'read':  [curses.COLOR_CYAN]*8,
     'write': [curses.COLOR_MAGENTA]*8,
-    'track': [curses.COLOR_BLACK],
     'used':  [curses.COLOR_GREEN]*6 + [curses.COLOR_YELLOW]*2 + [curses.COLOR_RED]*2,
 }
 pairs = {}
@@ -48,63 +71,247 @@ def put(scr, y, x, text, attr=0):
     try: scr.addnstr(y, x, text, w - 1 - x, attr)
     except curses.error: pass
 
+def human(n):
+    """Bytes -> lsblk-style size: 1K, 512M, 465.8G, 1.8T."""
+    if n < 1024: return str(n)
+    v = float(n)
+    for u in 'KMGTPE':
+        v /= 1024.0
+        if v < 1024 or u == 'E':
+            return f"{v:.1f}".rstrip('0').rstrip('.') + u
+
+def axis(scr, y, x, width):
+    """Faint baseline marking the graph area (an x axis); bars are drawn over it.
+    Uses ASCII '_' rather than a block glyph: some terminal fonts render U+2581 as a
+    diamond or a missing-glyph box, which reads as noise instead of a faint line."""
+    put(scr, y, x, '_' * width, curses.A_DIM)
+
 def meter(scr, y, x, frac, name, idle, solid=False):
-    """Horizontal bar; gradient by position, or (solid) one colour by fill level."""
+    """Horizontal bar on a faint track; gradient by position, or (solid) one colour by fill level."""
     frac = max(0.0, min(1.0, frac))
     total = frac * BW
     dim = curses.A_DIM if idle else 0
+    axis(scr, y, x, BW)
     for i in range(BW):
         fill = total - i
         c = color(name, frac * (BW - 1), BW) if solid else color(name, i, BW)
-        if fill >= 1:     ch, attr = "█", c | dim
-        elif fill >= 1/8: ch, attr = EIGHTHS[int(fill*8)], c | dim
-        else:             ch, attr = "▁", pairs[('track', 0)]
+        if fill >= 1:                   ch, attr = GLYPHS['full'], c | dim
+        elif fill >= 1/8:               ch, attr = GLYPHS['h'][int(fill*8)], c | dim
+        elif i == 0 and total > 0:      ch, attr = GLYPHS['h'][1], c | dim     # any nonzero value shows at least a sliver
+        else:                           continue                             # unfilled part keeps the faint track
         put(scr, y, x + i, ch, attr)
 
-def timeline(scr, y, x, samples, idx, name, speak, width):
-    """One-line history graph (8 levels) of samples[...][idx]; newest on the right."""
+def timeline(scr, y, x, samples, idx, name, scale, width):
+    """One-line history graph (8 levels) of samples[...][idx]; newest on the right. Bars are drawn over a faint baseline."""
     vals = list(samples)[-width:]
     pad = width - len(vals)
+    axis(scr, y, x, width)
     for i in range(width):
-        if i < pad:
-            put(scr, y, x + i, "▁", pairs[('track', 0)]); continue
+        if i < pad: continue
         v = vals[i - pad][idx]
-        if v < 0.05:
-            put(scr, y, x + i, "▁", pairs[('track', 0)]); continue
-        lvl = max(1, min(8, int(round(v / speak * 8))))
-        put(scr, y, x + i, VBLOCKS[lvl], color(name, lvl - 1, 8))
+        if v < 0.05: continue
+        lvl = max(1, min(8, int(round(v / scale * 8))))
+        put(scr, y, x + i, GLYPHS['v'][lvl], color(name, lvl - 1, 8))
 
 def graph(scr, y0, x0, gh, cols, series, name, title, peak):
     """Tall vertical-bar timeline (detail view)."""
     put(scr, y0, x0, title, curses.A_BOLD)
     vals = list(series)[-cols:]
     pad = cols - len(vals)
+    axis(scr, y0 + gh, x0 + 8, cols)
     for row in range(gh):
         y = y0 + gh - row
         lab = f"{peak:>7.0f} " if row == gh-1 else (f"{0:>7} " if row == 0 else " "*8)
         put(scr, y, x0, lab, curses.A_DIM)
         for c, v in enumerate(vals):
             e = v / peak * gh * 8 - row * 8
-            ch = "█" if e >= 8 else (VBLOCKS[int(e)] if e >= 1 else " ")
+            ch = GLYPHS['full'] if e >= 8 else (GLYPHS['v'][int(e)] if e >= 1 else " ")
             if ch != " ":
                 put(scr, y, x0 + 8 + pad + c, ch, color(name, row, gh))
-            elif row == 0:
-                put(scr, y, x0 + 8 + pad + c, "▁", pairs[('track', 0)])
-        if row == 0:
-            for c in range(pad):
-                put(scr, y, x0 + 8 + c, "▁", pairs[('track', 0)])
+
+def history_scale(rows, hist, span, floor=10.0):
+    """Dynamic range shared by the history graphs and the meters: the busiest read/write sample in the
+    last `span` samples of every listed device, at least `floor` MB/s. One scale for all devices keeps
+    the bars comparable across disks; the exact READ/WRITE values are printed next to the meters."""
+    scale = floor
+    for r in rows:
+        hh = hist.get(r[1]['kname'])
+        if hh:
+            scale = max(scale, max(max(v) for v in list(hh)[-max(1, span):]))
+    return scale
+
+# --- platform backends -------------------------------------------------------------------------------------------
+# stats(): {kname: (sectors read, sectors written, ms busy or None)}   tree(): lsblk-shaped nodes
+
+class Linux:
+    """Counters from /proc/diskstats; device tree from lsblk."""
+    loops = True
+
+    def stats(self):
+        d = {}
+        with open('/proc/diskstats') as fh:
+            for l in fh:
+                f = l.split()
+                d[f[2]] = (int(f[5]), int(f[9]), int(f[12]))
+        return d
+
+    def tree(self):
+        out = subprocess.check_output(['lsblk', '-J', '-o', 'NAME,KNAME,TYPE,SIZE,MOUNTPOINT,FSAVAIL,FSUSE%'], stderr=subprocess.DEVNULL)
+        return json.loads(out)['blockdevices']
+
+class Darwin:
+    """Counters from IOKit (whole disks via IOBlockStorageDriver, APFS volumes via AppleAPFSVolume); tree from diskutil.
+    Volumes report no busy time, so their utilization is None."""
+    loops = False
+
+    def __init__(self):
+        self.io = ctypes.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
+        self.cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+        P, U = ctypes.c_void_p, ctypes.c_uint     # CF refs are pointers; IOKit objects are mach ports
+        io, cf = self.io, self.cf
+        io.IOServiceMatching.restype = P;                       io.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        io.IOServiceGetMatchingServices.restype = ctypes.c_int; io.IOServiceGetMatchingServices.argtypes = [U, P, ctypes.POINTER(U)]
+        io.IOIteratorNext.restype = U;                          io.IOIteratorNext.argtypes = [U]
+        io.IOObjectRelease.argtypes = [U]
+        io.IOObjectConformsTo.restype = ctypes.c_int;           io.IOObjectConformsTo.argtypes = [U, ctypes.c_char_p]
+        io.IORegistryEntryGetChildIterator.restype = ctypes.c_int
+        io.IORegistryEntryGetChildIterator.argtypes = [U, ctypes.c_char_p, ctypes.POINTER(U)]
+        io.IORegistryEntryCreateCFProperties.restype = ctypes.c_int
+        io.IORegistryEntryCreateCFProperties.argtypes = [U, ctypes.POINTER(P), P, U]
+        cf.CFPropertyListCreateData.restype = P;                cf.CFPropertyListCreateData.argtypes = [P, P, ctypes.c_long, U, ctypes.POINTER(P)]
+        cf.CFDataGetLength.restype = ctypes.c_long;             cf.CFDataGetLength.argtypes = [P]
+        cf.CFDataGetBytePtr.restype = ctypes.POINTER(ctypes.c_ubyte); cf.CFDataGetBytePtr.argtypes = [P]
+        cf.CFRelease.argtypes = [P]
+
+    def _props(self, obj):
+        """Registry properties of an IOKit object as a plain dict (CFDictionary -> XML plist)."""
+        io, cf, p, err = self.io, self.cf, ctypes.c_void_p(), ctypes.c_void_p()
+        if io.IORegistryEntryCreateCFProperties(obj, ctypes.byref(p), None, 0) != 0 or not p.value: return {}
+        try:
+            data = cf.CFPropertyListCreateData(None, p, 100, 0, ctypes.byref(err))   # kCFPropertyListXMLFormat_v1_0
+            if err.value: cf.CFRelease(err)
+            if not data: return {}   # restype c_void_p comes back as int or None
+            try:
+                return plistlib.loads(ctypes.string_at(cf.CFDataGetBytePtr(data), cf.CFDataGetLength(data)))
+            finally:
+                cf.CFRelease(data)
+        finally:
+            cf.CFRelease(p)
+
+    def _each(self, cls, fn):
+        """Call fn(object, properties) for every registered object of an IOKit class."""
+        io, it = self.io, ctypes.c_uint()
+        if io.IOServiceGetMatchingServices(0, io.IOServiceMatching(cls), ctypes.byref(it)) != 0: return   # 0 = default port
+        try:
+            while True:
+                obj = io.IOIteratorNext(it)
+                if not obj: break
+                try: fn(obj, self._props(obj))
+                finally: io.IOObjectRelease(obj)
+        finally:
+            io.IOObjectRelease(it)
+
+    def _media_name(self, obj):
+        """BSD name of the IOMedia (whole disk) that is a client of `obj`."""
+        io, it = self.io, ctypes.c_uint()
+        if io.IORegistryEntryGetChildIterator(obj, b'IOService', ctypes.byref(it)) != 0: return None
+        try:
+            while True:
+                c = io.IOIteratorNext(it)
+                if not c: return None
+                try:
+                    if io.IOObjectConformsTo(c, b'IOMedia'):
+                        k = self._props(c).get('BSD Name')
+                        if k: return k
+                finally:
+                    io.IOObjectRelease(c)
+        finally:
+            io.IOObjectRelease(it)
+
+    def stats(self):
+        d = {}
+        def disk(obj, props):
+            st = props.get('Statistics') or {}
+            k = self._media_name(obj)
+            if k:
+                busy = (st.get('Total Time (Read)') or 0) + (st.get('Total Time (Write)') or 0)   # ns
+                d[k] = ((st.get('Bytes (Read)') or 0) // 512, (st.get('Bytes (Write)') or 0) // 512, busy // 1000000)
+        def volume(obj, props):
+            st, k = props.get('Statistics') or {}, props.get('BSD Name')
+            if k:
+                d[k] = ((st.get('Bytes read from block device') or 0) // 512,
+                        (st.get('Bytes written to block device') or 0) // 512, None)
+        self._each(b'IOBlockStorageDriver', disk)
+        self._each(b'AppleAPFSVolume', volume)
+        return d
+
+    def tree(self):
+        disks = plistlib.loads(subprocess.check_output(['diskutil', 'list', '-plist']))['AllDisksAndPartitions']
+
+        def node(d, typ):
+            return {'name': d['DeviceIdentifier'], 'kname': d['DeviceIdentifier'], 'type': typ,
+                    'size': human(d['Size']), 'mountpoint': d.get('MountPoint'), 'children': []}
+
+        def usage(n, d):
+            """FREE is what statvfs reports. USED is an APFS volume's own share of its container (volumes share free
+            space); other filesystems report allocated blocks, like lsblk."""
+            if not n['mountpoint']: return
+            try: v = os.statvfs(n['mountpoint'])
+            except OSError: return
+            n['fsavail'] = human(v.f_bavail * v.f_frsize)
+            if 'CapacityInUse' in d and d['Size']:
+                n['fsuse%'] = '%d%%' % round(d['CapacityInUse'] / d['Size'] * 100)
+            elif v.f_blocks:
+                n['fsuse%'] = '%d%%' % round((v.f_blocks - v.f_bfree) / v.f_blocks * 100)
+
+        def volumes(c):
+            vols = c.get('APFSVolumes', [])
+            host = {s['SnapshotBSD']: v for v in vols for s in v.get('MountedSnapshots', [])}   # snapshot -> its volume
+            out = {}
+            for v in vols:
+                if v['DeviceIdentifier'] in host: continue
+                n = out[v['DeviceIdentifier']] = node(v, 'vol')
+                if not n['mountpoint']:
+                    # A snapshot's I/O is counted on its volume, so an unmounted volume whose snapshot is mounted
+                    # (the sealed system volume) shows that mount point on the volume row.
+                    n['mountpoint'] = next((s['SnapshotMountPoint'] for s in v.get('MountedSnapshots', []) if s.get('SnapshotMountPoint')), None)
+                usage(n, v)
+            for v in vols:                                    # snapshot mounted next to its mounted volume: nest it
+                if v['DeviceIdentifier'] in host and host[v['DeviceIdentifier']].get('MountPoint'):
+                    n = node(v, 'snap'); usage(n, v)
+                    out[host[v['DeviceIdentifier']]['DeviceIdentifier']]['children'].append(n)
+            return list(out.values())
+
+        def container(c):
+            n = node(c, 'apfs')                               # synthesized disk: no counters of its own
+            n['children'] = volumes(c)
+            return n
+
+        hosts = {}                                            # kname -> node, so containers can hang off their store
+        def build(d, typ):
+            n = node(d, typ); usage(n, d); hosts[n['kname']] = n
+            n['children'] = [build(p, 'part') for p in d.get('Partitions', [])]
+            return n
+
+        out = [build(d, 'disk') for d in disks if 'APFSPhysicalStores' not in d]
+        for c in disks:                                       # diskutil lists synthesized containers at top level
+            if 'APFSPhysicalStores' in c:
+                host = next((hosts[s['DeviceIdentifier']] for s in c['APFSPhysicalStores'] if s['DeviceIdentifier'] in hosts), None)
+                (host['children'] if host else out).append(container(c))
+        return out
+
+if sys.platform.startswith('linux'):
+    BACKEND = Linux()
+elif sys.platform == 'darwin':
+    BACKEND = Darwin()
+else:
+    sys.exit('iotree: needs Linux or macOS')
 
 def stats():
-    d = {}
-    with open('/proc/diskstats') as fh:
-        for l in fh:
-            f = l.split()
-            d[f[2]] = (int(f[5]), int(f[9]), int(f[12]))
-    return d
+    return BACKEND.stats()
 
 def tree():
-    out = subprocess.check_output(['lsblk', '-J', '-o', 'NAME,KNAME,TYPE,SIZE,MOUNTPOINT,FSAVAIL,FSUSE%'], stderr=subprocess.DEVNULL)
-    return json.loads(out)['blockdevices']
+    return BACKEND.tree()
 
 def walk(nodes, a, b, dt, depth, rows, show_loop):
     for n in nodes:
@@ -114,11 +321,30 @@ def walk(nodes, a, b, dt, depth, rows, show_loop):
         if k in a and k in b:
             r = (b[k][0]-a[k][0])*512/dt/1048576
             w = (b[k][1]-a[k][1])*512/dt/1048576
-            u = max(0, min(100, (b[k][2]-a[k][2])/dt/10))
+            u = max(0, min(100, (b[k][2]-a[k][2])/dt/10)) if b[k][2] is not None else None
         else:
-            r = w = u = 0
+            r = w = u = None
         rows.append((depth, n, r, w, u))
         walk(n.get('children', []), a, b, dt, depth+1, rows, show_loop)
+
+def prune(rows, hist, span):
+    """Drop the rows with no I/O in their last `span` samples and none below them; the parents of a kept row stay.
+    Returns the kept rows and, for every device, its nearest kept parent row (None for a top-level disk)."""
+    def busy(row):
+        _, n, r, wr, u = row
+        if r is None: return False
+        recent = list(hist.get(n['kname'], ( )))[-span:]
+        return r > 0 or wr > 0 or (u or 0) >= 1 or any(x > 0 or y > 0 for x, y in recent)
+    keep, need = [False]*len(rows), None
+    for j in reversed(range(len(rows))):            # a busy row, and each of its parents, stays
+        if busy(rows[j]) or (need is not None and rows[j][0] < need):
+            keep[j] = True; need = rows[j][0]
+    out, stack, parent = [], [], {}
+    for j, row in enumerate(rows):
+        while stack and stack[-1][0] >= row[0]: stack.pop()
+        parent[row[1]['kname']] = stack[-1] if stack else None
+        if keep[j]: stack.append(row); out.append(row)
+    return out, parent
 
 def main(scr):
     curses.curs_set(0)
@@ -127,9 +353,12 @@ def main(scr):
     args = [x for x in sys.argv[1:] if not x.startswith('--')]
     iv = float(args[0]) if args else 1.0
     show_loop = False
+    show_inactive = '--hide-inactive' not in sys.argv
     show_meters = '--no-bars' not in sys.argv
     show_spark = '--no-spark' not in sys.argv
     show_graph = '--graph' in sys.argv
+    full = '--full' in sys.argv or '--blocks' in sys.argv
+    set_glyphs(3 if '--ascii' in sys.argv else 2 if '--density' in sys.argv else 1 if full else 0)
     hist = {}
     sel_k = None
     a = stats(); t0 = time.time()
@@ -141,7 +370,9 @@ def main(scr):
         if ch == ord('+'): iv = min(10, iv + 0.5)
         if ch == ord('-'): iv = max(0.5, iv - 0.5)
         if ch == ord('l'): show_loop = not show_loop
+        if ch == ord('i'): show_inactive = not show_inactive; last = 0
         if ch == ord('b'): show_meters = not show_meters
+        if ch == ord('a'): set_glyphs(glyph_mode + 1)
         if ch == ord('s'): show_spark = not show_spark
         if ch == ord('g'): show_graph = not show_graph
         keys = [r[1]['kname'] for r in rows]
@@ -157,11 +388,14 @@ def main(scr):
             try: walk(tree(), a, b, dt, 0, rows, show_loop)
             except Exception: pass
             for _, n, r, wr, u in rows:
-                hist.setdefault(n['kname'], deque(maxlen=HIST)).append((r, wr))
+                hist.setdefault(n['kname'], deque(maxlen=HIST)).append((r or 0, wr or 0))
             a, t0, last = b, now, now
+            if not show_inactive:
+                rows, parent = prune(rows, hist, max(1, round(IDLE_AFTER / iv)))
+                if sel_k not in [x[1]['kname'] for x in rows]:     # the selected device is hidden: select its nearest shown parent
+                    sel_k = parent[sel_k][1]['kname'] if parent.get(sel_k) else (rows[0][1]['kname'] if rows else None)
         h, w = scr.getmaxyx()
         scr.erase()
-        peak = max([100.0] + [max(r, wr) for _, _, r, wr, _ in rows])
 
         # layout: per-device graphs take priority; meters auto-hide when the window is too narrow
         need = SIZEW + 10 + 12 + 6 + 3 * BW + 2 + 2 + MIN_GW + 1
@@ -184,28 +418,24 @@ def main(scr):
         vis = max(1, list_lines // lh)
         off = max(0, si - vis + 1)
 
-        # shared scale for per-device graphs
-        speak = 10.0
-        if graphs:
-            for r in rows:
-                hh = hist.get(r[1]['kname'])
-                if hh:
-                    speak = max(speak, max(max(v) for v in list(hh)[-GW:]))
+        # dynamic range shared by the per-device graphs and meters: busiest sample in the visible window, at least 10 MB/s
+        scale = history_scale(rows, hist, GW)
 
         m = ' ' * BW if meters else ''
         sp = ' ' if meters else ''
         hdr = (f"{'DEVICE':<34}{'TYPE':<6}{'SIZE':>6} {'FREE':>6} {'USED':<{BW}} {'':>4} {'READ MB/s':>9} {m}"
                f"{sp}{'WRITE MB/s':>10} {m}{sp}{'UTIL':>5} {m}")
-        hdr += f"  {'HISTORY (R/W, scale 0-%d MB/s)' % speak}" if graphs else "  MOUNT"
+        hdr += (f"  HISTORY (R/W, scale 0-{scale:.0f} MB/s)" if graphs
+                else f"  MOUNT  (R/W scale 0-{scale:.0f} MB/s)")
         put(scr, 0, 0, hdr.ljust(w), curses.A_REVERSE)
 
         for i, (d, n, r, wr, u) in enumerate(rows[off:off+vis]):
             y = 1 + i * lh
             selected = (n['kname'] == sel_k)
-            idle = r == 0 and wr == 0 and u < 1
+            idle = r is None or (r == 0 and wr == 0 and (u or 0) < 1)
             base = curses.A_DIM if idle else 0
             if d == 0 or selected: base |= curses.A_BOLD
-            name = ('▶' if selected else ' ') + ('  '*d + n['name'])[:32]
+            name = (GLYPHS['sel'] if selected else ' ') + ('  '*d + n['name'])[:32]
             mp = n.get('mountpoint') or ''
             x = 0
             put(scr, y, x, f"{name:<34}{n['type']:<6}{n['size']:>6} ", base); x += 47
@@ -217,22 +447,28 @@ def main(scr):
                 put(scr, y, x, f" {p:>3}% ", color('used', p/100*(BW-1), BW) | curses.A_BOLD); x += 6
             else:
                 put(scr, y, x, f"{'-':>6} ", curses.A_DIM); x += 7 + BW + 6
-            put(scr, y, x, f"{r:>9.1f} ", base); x += 10
-            if meters: meter(scr, y, x, r/peak, 'read', idle); x += BW
-            put(scr, y, x, f" {wr:>10.1f} ", base); x += 12
-            if meters: meter(scr, y, x, wr/peak, 'write', idle); x += BW
-            put(scr, y, x, f" {u:>4.0f}% ", base); x += 6
-            if meters: meter(scr, y, x, u/100, 'util', idle); x += BW
+            # a device with no counters (a non-APFS partition on macOS) shows '-' instead of a misleading 0
+            rs = f"{r:>9.1f} " if r is not None else f"{'-':>9} "
+            ws = f" {wr:>10.1f} " if wr is not None else f" {'-':>10} "
+            us = f" {u:>4.0f}% " if u is not None else f" {'-':>4}  "
+            put(scr, y, x, rs, base); x += 10
+            if meters: meter(scr, y, x, (r or 0)/scale, 'read', idle); x += BW
+            put(scr, y, x, ws, base); x += 12
+            if meters: meter(scr, y, x, (wr or 0)/scale, 'write', idle); x += BW
+            put(scr, y, x, us, base); x += 6
+            if meters: meter(scr, y, x, (u or 0)/100, 'util', idle); x += BW
             if graphs:
                 hh = hist.get(n['kname'], [])
                 put(scr, y, gx, "R ", pairs[('read', 2)] | curses.A_BOLD)
-                timeline(scr, y, gx + 2, hh, 0, 'read', speak, GW)
+                timeline(scr, y, gx + 2, hh, 0, 'read', scale, GW)
                 if mp:
-                    put(scr, y + 1, 3 + 2*d, "↳ " + mp, curses.A_DIM)
+                    put(scr, y + 1, 3 + 2*d, GLYPHS['mount'] + mp, curses.A_DIM)
                 put(scr, y + 1, gx, "W ", pairs[('write', 2)] | curses.A_BOLD)
-                timeline(scr, y + 1, gx + 2, hh, 1, 'write', speak, GW)
+                timeline(scr, y + 1, gx + 2, hh, 1, 'write', scale, GW)
             else:
                 put(scr, y, x, f"  {mp}", base)
+        if not rows and not show_inactive:
+            put(scr, 1, 0, f" No disk activity in the last {IDLE_AFTER} seconds. Press i to show inactive devices. ", curses.A_DIM)
 
         if gh and sel_k in hist:
             cols = max(10, w - 10)
@@ -248,11 +484,15 @@ def main(scr):
                   f"{lbl}  WRITE MB/s", gpeak)
 
         onoff = lambda v: 'on' if v else 'off'
+        loops = f" | l loops:{onoff(show_loop)}" if BACKEND.loops else ''
         foot = (f" {iv:.1f}s | ↑/↓ select | s graphs:{'too narrow' if show_spark and not graphs else onoff(graphs)} | b bars:{'auto-off' if show_meters and not meters else onoff(meters)} "
-                f"| g detail:{onoff(show_graph)} | l loops:{onoff(show_loop)} | +/- interval | q quit ")
+                f"| a glyphs:{GLYPH_MODES[glyph_mode][0]} | g detail:{onoff(show_graph)} | i inactive:{'shown' if show_inactive else 'hidden'}{loops} | +/- interval | q quit ")
         put(scr, h-1, 0, foot.ljust(w-1), curses.A_REVERSE)
         scr.refresh()
 
 if __name__ == '__main__':
-    try: curses.wrapper(main)
-    except KeyboardInterrupt: pass
+    if '--glyph-test' in sys.argv:
+        glyph_test()
+    else:
+        try: curses.wrapper(main)
+        except KeyboardInterrupt: pass

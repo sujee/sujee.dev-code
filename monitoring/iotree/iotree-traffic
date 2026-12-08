@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""iotree-traffic: generate synthetic disk I/O so iotree's meters and graphs have something to show.
+
+Run iotree in another terminal, then:
+  iotree-traffic                       # 60 s: one writer + one reader per target (default, best for meters)
+  iotree-traffic 120                   # 2 minutes
+  iotree-traffic 0                     # until Ctrl-C
+  iotree-traffic 30 --mb 256           # larger working set
+  iotree-traffic --read-back           # sequential: write a chunk, fsync, read it back
+  iotree-traffic --read-only           # reads only
+  iotree-traffic --write-only          # writes only
+  iotree-traffic --verify              # also check that read data matches what was written
+  iotree-traffic --all                 # every writable mounted volume + the system volume
+  iotree-traffic --path /Volumes/a --path /Volumes/b   # several specific volumes
+  iotree-traffic --path /Volumes/usb   # scratch file inside that directory
+  iotree-traffic --path /tmp/x.bin     # new file; an existing file needs --force
+
+The default runs a writer and a reader at the same time, so the READ and WRITE meters are both
+active. --read-back is the more realistic sequential pattern (write, fsync, read the same chunk).
+Writes are fsync'd so they reach the device; reads bypass the page cache (F_NOCACHE on macOS,
+posix_fadvise(DONTNEED) on Linux) so they show up as device reads.
+The script only touches its own scratch files: fixed-size files that are rewritten in place and
+removed at the end. It never overwrites an existing file unless --force is given.
+"""
+import argparse, glob, os, sys, tempfile, threading, time
+
+def set_nocache(fd):
+    """Bypass the page cache for this descriptor (macOS F_NOCACHE; Linux posix_fadvise DONTNEED)."""
+    try:
+        if sys.platform == 'darwin':
+            import fcntl
+            fcntl.fcntl(fd, 48, 1)                        # F_NOCACHE
+        elif hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass                                             # e.g. a filesystem that does not support it
+
+def drop_cache(fd, off, n):
+    """Linux: evict just-written pages so later reads hit the device."""
+    if sys.platform != 'darwin' and hasattr(os, 'posix_fadvise'):
+        try: os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
+        except OSError: pass
+
+def discover_volumes():
+    """Writable mounted volumes other than the boot volume (macOS /Volumes/*, Linux /media, /mnt, /run/media).
+    Returns (writable, skipped) so --all can say which volumes it could not use."""
+    roots = ['/Volumes/*'] if sys.platform == 'darwin' else ['/media/*', '/media/*/*', '/mnt/*', '/run/media/*/*']
+    out, skipped, seen = [], [], set()
+    for pattern in roots:
+        for p in sorted(glob.glob(pattern)):
+            name = os.path.basename(p)
+            if name.startswith('.') or os.path.islink(p) or not os.path.ismount(p): continue
+            try:
+                real = os.path.realpath(p)
+            except OSError:
+                continue
+            if real in seen: continue
+            seen.add(real)
+            if not os.access(p, os.W_OK):
+                skipped.append(p); continue
+            out.append(p)
+    return out, skipped
+
+def scratch_path(p, force):
+    """Turn a --path argument into a scratch file path; an existing file needs --force."""
+    if p and os.path.isdir(p):
+        fd, path = tempfile.mkstemp(prefix='iotree-traffic-', suffix='.bin', dir=p)
+        os.close(fd)
+        return path
+    if p:
+        if os.path.exists(p) and not force:
+            raise FileExistsError(f'{p} already exists; use --force to overwrite it')
+        return p
+    fd, path = tempfile.mkstemp(prefix='iotree-traffic-', suffix='.bin')
+    os.close(fd)
+    return path
+
+def writer(path, size, chunk, buf, fsync, stop, done):
+    """Continuously rewrite the working set, fsync after each chunk. Writes bypass the page cache
+    so the data is not left cached (otherwise the reader would never hit the device)."""
+    off = 0
+    f = open(path, 'r+b', buffering=0)
+    set_nocache(f.fileno())
+    try:
+        while not stop.is_set():
+            f.seek(off); f.write(buf)
+            if fsync:
+                try: os.fsync(f.fileno())
+                except OSError: fsync = False
+            drop_cache(f.fileno(), off, len(buf))
+            done['w'] += len(buf)
+            off = (off + len(buf)) % size
+            time.sleep(0.05)
+    finally:
+        f.close()
+
+def reader(path, size, chunk, buf, stop, done, verify=False):
+    """Continuously read the working set with the page cache bypassed."""
+    off = 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        set_nocache(fd)
+        while not stop.is_set():
+            os.lseek(fd, off, os.SEEK_SET)
+            data = os.read(fd, chunk)
+            done['r'] += len(data)
+            if verify and data != buf[:len(data)]: done['bad'] += 1
+            off = (off + chunk) % size
+            time.sleep(0.05)
+    finally:
+        os.close(fd)
+
+def readback(path, size, chunk, buf, fsync, stop, done, verify=False):
+    """Sequential: write a chunk, fsync, read the same chunk back."""
+    off = 0
+    wf = open(path, 'r+b', buffering=0)
+    set_nocache(wf.fileno())
+    rf = os.open(path, os.O_RDONLY)
+    set_nocache(rf)
+    try:
+        while not stop.is_set():
+            wf.seek(off); wf.write(buf)
+            if fsync:
+                try: os.fsync(wf.fileno())
+                except OSError: fsync = False
+            drop_cache(wf.fileno(), off, len(buf))
+            done['w'] += len(buf)
+            os.lseek(rf, off, os.SEEK_SET)
+            data = os.read(rf, chunk)
+            done['r'] += len(data)
+            if verify and data != buf[:len(data)]: done['bad'] += 1
+            off = (off + chunk) % size
+            time.sleep(0.05)
+    finally:
+        wf.close(); os.close(rf)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('seconds', nargs='?', type=float, default=60, help='duration in seconds; 0 = until Ctrl-C (default: 60)')
+    ap.add_argument('--path', action='append', help='directory, or a new file path; repeat to exercise several disks/volumes')
+    ap.add_argument('--all', action='store_true', help='exercise every writable mounted volume plus the system volume')
+    ap.add_argument('--force', action='store_true', help='overwrite an existing --path file (it is deleted at the end)')
+    ap.add_argument('--mb', type=int, default=64, help='working-set size in MB per target (default: 64)')
+    ap.add_argument('--chunk', type=int, default=4, help='I/O chunk size in MB (default: 4)')
+    ap.add_argument('--read-back', action='store_true', help='sequential write -> fsync -> read-back instead of concurrent read+write')
+    ap.add_argument('--read-only', action='store_true', help='only read (the working set is still created first)')
+    ap.add_argument('--write-only', action='store_true', help='only write')
+    ap.add_argument('--verify', action='store_true', help='check that read data matches what was written')
+    ap.add_argument('--no-fsync', action='store_true', help='skip fsync (faster, but writes may stay in the page cache)')
+    args = ap.parse_args()
+
+    targets, skipped = [], []
+    if args.all:
+        targets.append(None)                             # system volume (a temp file)
+        vols, skipped = discover_volumes()
+        targets.extend(vols)
+    if args.path: targets.extend(args.path)
+    if not targets: targets = [None]
+    seen, unique = set(), []
+    for t in targets:
+        key = None if t is None else os.path.realpath(t)
+        if key in seen: continue
+        seen.add(key); unique.append(t)
+    targets = unique
+
+    size = max(args.mb, args.chunk) * (1 << 20)
+    chunk = args.chunk * (1 << 20)
+    buf = os.urandom(chunk)
+    if args.read_back:      mode, label = 'seq', 'write+read-back'
+    elif args.read_only:    mode, label = 'r',   'read-only'
+    elif args.write_only:   mode, label = 'w',   'write-only'
+    else:                   mode, label = 'rw',  'concurrent read+write'
+    stop = threading.Event()
+    jobs = []                                             # (label, path, done, threads)
+
+    for p in skipped:
+        print(f'iotree-traffic: skipping {p}: not writable by this user', file=sys.stderr)
+
+    for t in targets:
+        try:
+            path = scratch_path(t, args.force)
+        except OSError as e:
+            print(f'iotree-traffic: skipping {t}: {e}', file=sys.stderr); continue
+        try:
+            with open(path, 'wb') as f:                   # create the working set
+                set_nocache(f.fileno())
+                for off in range(0, size, chunk):
+                    f.write(buf)
+                f.flush(); os.fsync(f.fileno())
+                drop_cache(f.fileno(), 0, size)
+        except OSError as e:
+            print(f'iotree-traffic: skipping {path}: {e}', file=sys.stderr)
+            try: os.remove(path)
+            except OSError: pass
+            continue
+        done = {'w': 0, 'r': 0, 'bad': 0}
+        fsync = not args.no_fsync
+        ts = []
+        if mode == 'rw':
+            ts.append(threading.Thread(target=writer, args=(path, size, chunk, buf, fsync, stop, done), daemon=True))
+            ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
+        elif mode == 'seq':
+            ts.append(threading.Thread(target=readback, args=(path, size, chunk, buf, fsync, stop, done, args.verify), daemon=True))
+        elif mode == 'r':
+            ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
+        else:
+            ts.append(threading.Thread(target=writer, args=(path, size, chunk, buf, fsync, stop, done), daemon=True))
+        for th in ts: th.start()
+        jobs.append((t or '(system volume)', path, done, ts))
+
+    if not jobs:
+        sys.exit('iotree-traffic: no writable targets')
+    dur = 'until Ctrl-C' if args.seconds <= 0 else f'for {args.seconds:g}s'
+    print(f'iotree-traffic: {label} {dur}, {args.mb} MB per target, {len(jobs)} target(s)  (Ctrl-C to stop)')
+    for name, path, _, _ in jobs:
+        print(f'  {name}: {path}')
+    try:
+        if args.seconds > 0:
+            time.sleep(args.seconds)
+        else:
+            while True: time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        for _, _, _, ts in jobs:
+            for th in ts: th.join(timeout=2)
+        for _, path, _, _ in jobs:
+            try: os.remove(path)
+            except OSError: pass
+        print('iotree-traffic: done')
+        for name, _, done, _ in jobs:
+            extra = f', {done["bad"]} read mismatches' if args.verify else ''
+            print(f'  {name}: wrote {done["w"]/2**20:.0f} MB, read {done["r"]/2**20:.0f} MB{extra}')
+
+if __name__ == '__main__':
+    main()
