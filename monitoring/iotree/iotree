@@ -112,8 +112,8 @@ def walk(nodes, a, b, dt, depth, rows, show_loop):
             continue
         k = n['kname']
         if k in a and k in b:
-            r = (b[k][0]-a[k][0])*512/dt/1e6
-            w = (b[k][1]-a[k][1])*512/dt/1e6
+            r = (b[k][0]-a[k][0])*512/dt/1048576
+            w = (b[k][1]-a[k][1])*512/dt/1048576
             u = max(0, min(100, (b[k][2]-a[k][2])/dt/10))
         else:
             r = w = u = 0
