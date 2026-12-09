@@ -96,6 +96,7 @@ class FakeBackend:
     """Counters that grow by the given amount on every stats() call (the calls are a second apart), so the
     rates are the same on every frame; and a device tree. tree() hands out copies because walk() annotates nodes."""
     loops = True
+    util = True
 
     def __init__(self, activity=None, tree=None):
         self.activity, self.nodes, self.calls = ACTIVITY if activity is None else activity, tree or TREE, 0
@@ -485,6 +486,24 @@ class App(NoTerminalTestCase):
         self.assertIsNone(scr.device('loop0'))
         self.assertTrue(scr.attr(lines.index(sdb), 1) & curses.A_DIM)          # a device without I/O is dim
         self.assertFalse(scr.attr(lines.index(sda), 1) & curses.A_DIM)
+
+    def test_without_utilisation_the_column_and_its_meter_are_left_out(self):
+        class NoUtil(FakeBackend):
+            util = False
+            loops = False
+        with_util, without = run_app(), run_app(backend=NoUtil())
+        self.assertIn('UTIL', with_util.lines[0]); self.assertNotIn('UTIL', without.lines[0])
+        self.assertIn('20%', with_util.device('sda')); self.assertNotIn('20%', without.device('sda'))
+        self.assertIn('WRITE MB/s', without.lines[0])
+        # the graphs move left into the space of the column
+        self.assertLess(without.lines[0].index('HISTORY'), with_util.lines[0].index('HISTORY'))
+        self.assertEqual(without.selected(), 'sda')
+        self.assertNotIn('loops', without.lines[-1])
+
+    def test_without_utilisation_the_layout_needs_less_width(self):
+        class NoUtil(FakeBackend): util = False
+        self.assertIn('bars:auto-off', run_app(size=(40, 148)).lines[-1])
+        self.assertIn('bars:on', run_app(size=(40, 148), backend=NoUtil()).lines[-1])
 
     def test_the_arrow_keys_move_the_selection(self):
         for keys, name in [('', 'sda'), ('jj', 'sdb'), ('jjk', 'sda1'), ('kk', 'sda'),

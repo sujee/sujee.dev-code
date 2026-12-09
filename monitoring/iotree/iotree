@@ -143,6 +143,7 @@ def history_scale(rows, hist, span, floor=10.0):
 class Linux:
     """Counters from /proc/diskstats; device tree from lsblk."""
     loops = True
+    util = True                                  # the I/O time counter gives real busy time
 
     def stats(self):
         d = {}
@@ -158,9 +159,10 @@ class Linux:
 
 class Darwin:
     """Counters from IOKit (whole disks via IOBlockStorageDriver, APFS volumes via AppleAPFSVolume); tree from diskutil.
-    Utilization is None: volumes report no I/O time, and a disk's read/write times are summed over overlapping
-    requests, so they are not busy time."""
+    No utilization (the UTIL column is not shown): volumes report no I/O time, and a disk's read/write times are
+    summed over overlapping requests, so they are not busy time."""
     loops = False
+    util = False
 
     def __init__(self):
         self.io = ctypes.CDLL('/System/Library/Frameworks/IOKit.framework/IOKit')
@@ -414,9 +416,11 @@ def main(scr, iv):
         scr.erase()
 
         # layout: per-device graphs take priority; meters auto-hide when the window is too narrow
-        need = SIZEW + 10 + 12 + 6 + 3 * BW + 2 + 2 + MIN_GW + 1
+        uw = 6 if BACKEND.util else 0                  # width of the UTIL text; its meter adds BW
+        nm = 3 if BACKEND.util else 2                  # meters per device
+        need = SIZEW + 10 + 12 + uw + nm * BW + 2 + 2 + MIN_GW + 1
         meters = show_meters and not (show_spark and w < need)
-        fixed = SIZEW + 10 + 12 + 6 + (3 * BW if meters else 0)
+        fixed = SIZEW + 10 + 12 + uw + (nm * BW if meters else 0)
         gx = fixed + 2
         GW = w - 1 - gx - 2          # minus 2-char R/W label
         graphs = show_spark and GW >= MIN_GW
@@ -441,7 +445,7 @@ def main(scr, iv):
         m = ' ' * BW if meters else ''
         sp = ' ' if meters else ''
         hdr = (f"{'DEVICE':<34}{'TYPE':<6}{'SIZE':>6} {'FREE':>6} {'USED':<{BW}} {'':>4} {'READ MB/s':>9} {m}"
-               f"{sp}{'WRITE MB/s':>10} {m}{sp}{'UTIL':>5} {m}")
+               f"{sp}{'WRITE MB/s':>10} {m}" + (f"{sp}{'UTIL':>5} {m}" if BACKEND.util else ''))
         hdr += (f"  HISTORY (R/W, scale 0-{scale:.0f} MB/s)" if graphs
                 else f"  MOUNT  (R/W scale 0-{scale:.0f} MB/s)")
         put(scr, 0, 0, hdr.ljust(w), curses.A_REVERSE)
@@ -472,8 +476,9 @@ def main(scr, iv):
             if meters: meter(scr, y, x, (r or 0)/scale, 'read', idle); x += BW
             put(scr, y, x, ws, base); x += 12
             if meters: meter(scr, y, x, (wr or 0)/scale, 'write', idle); x += BW
-            put(scr, y, x, us, base); x += 6
-            if meters: meter(scr, y, x, (u or 0)/100, 'util', idle); x += BW
+            if BACKEND.util:
+                put(scr, y, x, us, base); x += 6
+                if meters: meter(scr, y, x, (u or 0)/100, 'util', idle); x += BW
             if graphs:
                 hh = hist.get(n['kname'], [])
                 put(scr, y, gx, "R ", pairs[('read', 2)] | curses.A_BOLD)
