@@ -46,6 +46,14 @@ Run `iotree-traffic` in a second terminal to give the graphs something to show. 
 
 See `./iotree-traffic --help` for more options.
 
+## Tests
+
+`test-iotree.py` checks the rate calculations, the device tree of both platforms, the meters and graphs, and the keys. It uses fake devices and a fake screen, so it never takes over your terminal and runs the same on Linux and macOS. It takes under a second.
+
+```bash
+./test-iotree.py
+```
+
 ## Install
 
 ```bash
