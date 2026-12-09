@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """iotree: live hierarchical disk I/O. Per-device read/write history graphs, meters, free space + usage bar, optional detail graph.
-Keys: up/down (j/k) select, s per-device graphs, b meters, a cycle glyphs (safe/full/density/ascii), g big detail graph, i hide inactive devices, +/- interval, l loop devs, q quit.
-Flags: iotree [interval] [--no-spark] [--no-bars] [--graph] [--hide-inactive] [--full] [--density] [--ascii] [--glyph-test]
+Keys: up/down (j/k) select, s per-device graphs, b meters, a cycle glyphs (full/safe/density/ascii), g big detail graph, i hide inactive devices, +/- interval, l loop devs, q quit.
+Flags: iotree [interval] [--no-spark] [--no-bars] [--graph] [--hide-inactive] [--safe] [--density] [--ascii] [--glyph-test]
 Platforms: Linux (/proc/diskstats, lsblk) and macOS (IOKit counters, diskutil)."""
 import curses, ctypes, json, os, plistlib, subprocess, sys, time
 from collections import deque
 
-# Glyph sets. Some terminal fonts only have the half/full blocks (▄ █ ▌) and draw the eighth
-# blocks (▁▂▃▅▆▇, ▉▊▋▍▎▏) as diamonds. 'full' is the pretty 8-level height ramp; 'safe' keeps
-# height bars using only ▄/█/▌; 'density' uses the left blocks; 'ascii' always works.
-# Key 'a' cycles full -> safe -> density -> ascii.
-GLYPHS_FULL    = {'v': " .▂▃▄▅▆▇█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ "}
-GLYPHS_SAFE    = {'v': " ▄▄▄▄████", 'h': " ▌▌▌▌▌▌▌", 'full': "█", 'sel': "▶", 'mount': "↳ "}
-GLYPHS_DENSITY = {'v': " ▏▎▍▌▋▊▉█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ "}
-GLYPHS_ASCII   = {'v': " .:-=+*#@", 'h': " .:-=+*#", 'full': "#", 'sel': ">", 'mount': "\\ "}
-GLYPH_MODES = [('safe', GLYPHS_SAFE), ('full', GLYPHS_FULL), ('density', GLYPHS_DENSITY), ('ascii', GLYPHS_ASCII)]
-GLYPHS = GLYPHS_SAFE
+# Glyph sets. 'full' is the 8-level height ramp; 'safe' keeps height bars using only ▄/█/▌, for fonts without the
+# eighth blocks; 'density' uses the left blocks; 'ascii' always works. Key 'a' cycles full -> safe -> density -> ascii.
+GLYPHS_FULL    = {'v': " .▂▃▄▅▆▇█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ ", 'arrows': "↑/↓"}
+GLYPHS_SAFE    = {'v': " ▄▄▄▄████", 'h': " ▌▌▌▌▌▌▌", 'full': "█", 'sel': "▶", 'mount': "↳ ", 'arrows': "↑/↓"}
+GLYPHS_DENSITY = {'v': " ▏▎▍▌▋▊▉█", 'h': " ▏▎▍▌▋▊▉", 'full': "█", 'sel': "▶", 'mount': "↳ ", 'arrows': "↑/↓"}
+GLYPHS_ASCII   = {'v': " .:-=+*#@", 'h': " .:-=+*#", 'full': "#", 'sel': ">", 'mount': "\\ ", 'arrows': "up/down"}
+GLYPH_MODES = [('full', GLYPHS_FULL), ('safe', GLYPHS_SAFE), ('density', GLYPHS_DENSITY), ('ascii', GLYPHS_ASCII)]
+GLYPHS = GLYPHS_FULL
 glyph_mode = 0
 
 def set_glyphs(mode):
@@ -82,8 +80,7 @@ def human(n):
 
 def axis(scr, y, x, width):
     """Faint baseline marking the graph area (an x axis); bars are drawn over it.
-    Uses ASCII '_' rather than a block glyph: some terminal fonts render U+2581 as a
-    diamond or a missing-glyph box, which reads as noise instead of a faint line."""
+    Uses ASCII '_' rather than a block glyph, so it draws the same in every font."""
     put(scr, y, x, '_' * width, curses.A_DIM)
 
 def meter(scr, y, x, frac, name, idle, solid=False):
@@ -156,12 +153,13 @@ class Linux:
         return d
 
     def tree(self):
-        out = subprocess.check_output(['lsblk', '-J', '-o', 'NAME,KNAME,TYPE,SIZE,MOUNTPOINT,FSAVAIL,FSUSE%'], stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(['lsblk', '-J', '-o', 'NAME,KNAME,TYPE,SIZE,MOUNTPOINT,FSAVAIL,FSUSE%'], stderr=subprocess.PIPE)
         return json.loads(out)['blockdevices']
 
 class Darwin:
     """Counters from IOKit (whole disks via IOBlockStorageDriver, APFS volumes via AppleAPFSVolume); tree from diskutil.
-    Volumes report no busy time, so their utilization is None."""
+    Utilization is None: volumes report no I/O time, and a disk's read/write times are summed over overlapping
+    requests, so they are not busy time."""
     loops = False
 
     def __init__(self):
@@ -234,8 +232,7 @@ class Darwin:
             st = props.get('Statistics') or {}
             k = self._media_name(obj)
             if k:
-                busy = (st.get('Total Time (Read)') or 0) + (st.get('Total Time (Write)') or 0)   # ns
-                d[k] = ((st.get('Bytes (Read)') or 0) // 512, (st.get('Bytes (Write)') or 0) // 512, busy // 1000000)
+                d[k] = ((st.get('Bytes (Read)') or 0) // 512, (st.get('Bytes (Write)') or 0) // 512, None)
         def volume(obj, props):
             st, k = props.get('Statistics') or {}, props.get('BSD Name')
             if k:
@@ -246,7 +243,7 @@ class Darwin:
         return d
 
     def tree(self):
-        disks = plistlib.loads(subprocess.check_output(['diskutil', 'list', '-plist']))['AllDisksAndPartitions']
+        disks = plistlib.loads(subprocess.check_output(['diskutil', 'list', '-plist'], stderr=subprocess.PIPE))['AllDisksAndPartitions']
 
         def node(d, typ):
             return {'name': d['DeviceIdentifier'], 'kname': d['DeviceIdentifier'], 'type': typ,
@@ -307,17 +304,12 @@ elif sys.platform == 'darwin':
 else:
     sys.exit('iotree: needs Linux or macOS')
 
-def stats():
-    return BACKEND.stats()
-
-def tree():
-    return BACKEND.tree()
-
-def walk(nodes, a, b, dt, depth, rows, show_loop):
+def walk(nodes, a, b, dt, depth, rows, show_loop, above=''):
     for n in nodes:
         if n['type'] == 'loop' and not show_loop:
             continue
         k = n['kname']
+        n['path'] = above + '/' + k      # unique per row: a RAID or LVM device is listed under each of its parents
         if k in a and k in b:
             r = (b[k][0]-a[k][0])*512/dt/1048576
             w = (b[k][1]-a[k][1])*512/dt/1048576
@@ -325,11 +317,11 @@ def walk(nodes, a, b, dt, depth, rows, show_loop):
         else:
             r = w = u = None
         rows.append((depth, n, r, w, u))
-        walk(n.get('children', []), a, b, dt, depth+1, rows, show_loop)
+        walk(n.get('children', []), a, b, dt, depth+1, rows, show_loop, n['path'])
 
 def prune(rows, hist, span):
     """Drop the rows with no I/O in their last `span` samples and none below them; the parents of a kept row stay.
-    Returns the kept rows and, for every device, its nearest kept parent row (None for a top-level disk)."""
+    Returns the kept rows and, for every row path, its nearest kept parent row (None for a top-level disk)."""
     def busy(row):
         _, n, r, wr, u = row
         if r is None: return False
@@ -342,58 +334,82 @@ def prune(rows, hist, span):
     out, stack, parent = [], [], {}
     for j, row in enumerate(rows):
         while stack and stack[-1][0] >= row[0]: stack.pop()
-        parent[row[1]['kname']] = stack[-1] if stack else None
+        parent[row[1]['path']] = stack[-1] if stack else None
         if keep[j]: stack.append(row); out.append(row)
     return out, parent
 
-def main(scr):
+def parse_interval(argv):
+    """The refresh interval in seconds from the command line (default 1); exits with a message if unusable."""
+    args = [x for x in argv if not x.startswith('--')]
+    if not args: return 1.0
+    try: iv = float(args[0])
+    except ValueError: iv = 0
+    if not 0 < iv < float('inf'):
+        sys.exit(f"iotree: interval must be a positive number of seconds, not '{args[0]}' (see --help)")
+    return iv
+
+def avoid_repeat_bug():
+    """Some curses builds (macOS ships 6.0) compress a run of one character with the terminal's `rep` sequence
+    but send only the low byte of a non-ASCII character, so long bars show as '\ufffd' diamonds. Terminals that
+    advertise `rep` (xterm-ghostty, for one) get the xterm-256color description, which has none."""
+    try:
+        curses.setupterm()
+        if curses.tigetstr('rep') and curses.tigetnum('colors') >= 256:
+            os.environ['TERM'] = 'xterm-256color'
+    except curses.error: pass            # unknown terminal: let curses.wrapper report it
+
+def main(scr, iv):
     curses.curs_set(0)
     curses.use_default_colors()
     init_colors()
-    args = [x for x in sys.argv[1:] if not x.startswith('--')]
-    iv = float(args[0]) if args else 1.0
     show_loop = False
     show_inactive = '--hide-inactive' not in sys.argv
     show_meters = '--no-bars' not in sys.argv
     show_spark = '--no-spark' not in sys.argv
     show_graph = '--graph' in sys.argv
-    full = '--full' in sys.argv or '--blocks' in sys.argv
-    set_glyphs(3 if '--ascii' in sys.argv else 2 if '--density' in sys.argv else 1 if full else 0)
+    safe = '--safe' in sys.argv          # 'full' is the default
+    set_glyphs(3 if '--ascii' in sys.argv else 2 if '--density' in sys.argv else 1 if safe else 0)
     hist = {}
-    sel_k = None
-    a = stats(); t0 = time.time()
-    rows = []; last = 0
+    sel = None                     # path of the selected row
+    a = BACKEND.stats(); t0 = time.time()
+    rows = all_rows = []; last = 0
+    error = ''                     # why the last device listing failed
     while True:
         scr.timeout(100)
         ch = scr.getch()
+        refilter = False
         if ch in (ord('q'), 27): return
         if ch == ord('+'): iv = min(10, iv + 0.5)
         if ch == ord('-'): iv = max(0.5, iv - 0.5)
         if ch == ord('l'): show_loop = not show_loop
-        if ch == ord('i'): show_inactive = not show_inactive; last = 0
+        if ch == ord('i'): show_inactive = not show_inactive; refilter = True
         if ch == ord('b'): show_meters = not show_meters
         if ch == ord('a'): set_glyphs(glyph_mode + 1)
         if ch == ord('s'): show_spark = not show_spark
         if ch == ord('g'): show_graph = not show_graph
-        keys = [r[1]['kname'] for r in rows]
+        keys = [r[1]['path'] for r in rows]
         if keys:
-            si = keys.index(sel_k) if sel_k in keys else 0
+            si = keys.index(sel) if sel in keys else 0
             if ch in (curses.KEY_UP, ord('k')):   si = max(0, si - 1)
             if ch in (curses.KEY_DOWN, ord('j')): si = min(len(keys) - 1, si + 1)
-            sel_k = keys[si]
+            sel = keys[si]
         now = time.time()
         if now - last >= iv:
-            b = stats(); dt = now - t0
-            rows = []
-            try: walk(tree(), a, b, dt, 0, rows, show_loop)
-            except Exception: pass
-            for _, n, r, wr, u in rows:
-                hist.setdefault(n['kname'], deque(maxlen=HIST)).append((r or 0, wr or 0))
+            b = BACKEND.stats(); dt = now - t0
+            all_rows, error = [], ''
+            try: walk(BACKEND.tree(), a, b, dt, 0, all_rows, show_loop)
+            except Exception as e:      # lsblk/diskutil say why on stderr
+                error = ' '.join((getattr(e, 'stderr', None) or b'').decode(errors='replace').split()) or f"{type(e).__name__}: {e}"
+            for k, v in {n['kname']: (r or 0, wr or 0) for _, n, r, wr, _ in all_rows}.items():   # one sample per device
+                hist.setdefault(k, deque(maxlen=HIST)).append(v)
             a, t0, last = b, now, now
+            refilter = True
+        if refilter:
+            rows = all_rows
             if not show_inactive:
                 rows, parent = prune(rows, hist, max(1, round(IDLE_AFTER / iv)))
-                if sel_k not in [x[1]['kname'] for x in rows]:     # the selected device is hidden: select its nearest shown parent
-                    sel_k = parent[sel_k][1]['kname'] if parent.get(sel_k) else (rows[0][1]['kname'] if rows else None)
+                if sel not in [x[1]['path'] for x in rows]:     # the selected device is hidden: select its nearest shown parent
+                    sel = parent[sel][1]['path'] if parent.get(sel) else (rows[0][1]['path'] if rows else None)
         h, w = scr.getmaxyx()
         scr.erase()
 
@@ -405,8 +421,8 @@ def main(scr):
         GW = w - 1 - gx - 2          # minus 2-char R/W label
         graphs = show_spark and GW >= MIN_GW
         lh = 2 if graphs else 1      # lines per device
-        keys = [r[1]['kname'] for r in rows]
-        si = keys.index(sel_k) if sel_k in keys else 0
+        keys = [r[1]['path'] for r in rows]
+        si = keys.index(sel) if sel in keys else 0
 
         gh = 0
         if show_graph and h >= 26:
@@ -418,8 +434,9 @@ def main(scr):
         vis = max(1, list_lines // lh)
         off = max(0, si - vis + 1)
 
-        # dynamic range shared by the per-device graphs and meters: busiest sample in the visible window, at least 10 MB/s
-        scale = history_scale(rows, hist, GW)
+        # dynamic range shared by the per-device graphs and meters: busiest sample in the visible window (without graphs,
+        # the last IDLE_AFTER seconds), at least 10 MB/s
+        scale = history_scale(rows, hist, GW if graphs else max(1, round(IDLE_AFTER / iv)))
 
         m = ' ' * BW if meters else ''
         sp = ' ' if meters else ''
@@ -431,7 +448,7 @@ def main(scr):
 
         for i, (d, n, r, wr, u) in enumerate(rows[off:off+vis]):
             y = 1 + i * lh
-            selected = (n['kname'] == sel_k)
+            selected = (n['path'] == sel)
             idle = r is None or (r == 0 and wr == 0 and (u or 0) < 1)
             base = curses.A_DIM if idle else 0
             if d == 0 or selected: base |= curses.A_BOLD
@@ -467,17 +484,20 @@ def main(scr):
                 timeline(scr, y + 1, gx + 2, hh, 1, 'write', scale, GW)
             else:
                 put(scr, y, x, f"  {mp}", base)
-        if not rows and not show_inactive:
+        if error:
+            put(scr, h-2 if rows else 1, 0, f" Cannot list devices: {error} ", curses.A_BOLD)
+        elif not rows and not show_inactive:
             put(scr, 1, 0, f" No disk activity in the last {IDLE_AFTER} seconds. Press i to show inactive devices. ", curses.A_DIM)
 
-        if gh and sel_k in hist:
+        picked = next((r[1] for r in rows if r[1]['path'] == sel), None)
+        if gh and picked and picked['kname'] in hist:
             cols = max(10, w - 10)
-            data = hist[sel_k]
+            data = hist[picked['kname']]
             win = list(data)[-cols:]
             gpeak = max([10.0] + [max(v) for v in win])
             span = min(len(data), cols) * iv
             top = h - 1 - (2*gh + 3)
-            lbl = next((r[1]['name'] for r in rows if r[1]['kname'] == sel_k), sel_k)
+            lbl = picked['name']
             graph(scr, top, 0, gh, cols, [v[0] for v in data], 'read',
                   f"{lbl}  READ MB/s   (scale 0-{gpeak:.0f}, last {span:.0f}s)", gpeak)
             graph(scr, top + gh + 2, 0, gh, cols, [v[1] for v in data], 'write',
@@ -485,14 +505,19 @@ def main(scr):
 
         onoff = lambda v: 'on' if v else 'off'
         loops = f" | l loops:{onoff(show_loop)}" if BACKEND.loops else ''
-        foot = (f" {iv:.1f}s | ↑/↓ select | s graphs:{'too narrow' if show_spark and not graphs else onoff(graphs)} | b bars:{'auto-off' if show_meters and not meters else onoff(meters)} "
-                f"| a glyphs:{GLYPH_MODES[glyph_mode][0]} | g detail:{onoff(show_graph)} | i inactive:{'shown' if show_inactive else 'hidden'}{loops} | +/- interval | q quit ")
-        put(scr, h-1, 0, foot.ljust(w-1), curses.A_REVERSE)
+        foot = (f" {iv:.1f}s +/- | {GLYPHS['arrows']} select | s graphs:{'too narrow' if show_spark and not graphs else onoff(graphs)} | b bars:{'auto-off' if show_meters and not meters else onoff(meters)} "
+                f"| a glyphs:{GLYPH_MODES[glyph_mode][0]} | g detail:{onoff(show_graph)} | i inactive:{'shown' if show_inactive else 'hidden'}{loops}")
+        quit_hint = ' | q quit '
+        put(scr, h-1, 0, (foot[:max(0, w - 1 - len(quit_hint))] + quit_hint).ljust(w-1), curses.A_REVERSE)   # quit always shows
         scr.refresh()
 
 if __name__ == '__main__':
-    if '--glyph-test' in sys.argv:
+    if '-h' in sys.argv or '--help' in sys.argv:
+        print(__doc__)
+    elif '--glyph-test' in sys.argv:
         glyph_test()
     else:
-        try: curses.wrapper(main)
+        iv = parse_interval(sys.argv[1:])
+        avoid_repeat_bug()
+        try: curses.wrapper(main, iv)
         except KeyboardInterrupt: pass

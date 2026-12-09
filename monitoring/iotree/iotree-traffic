@@ -22,7 +22,7 @@ posix_fadvise(DONTNEED) on Linux) so they show up as device reads.
 The script only touches its own scratch files: fixed-size files that are rewritten in place and
 removed at the end. It never overwrites an existing file unless --force is given.
 """
-import argparse, glob, os, sys, tempfile, threading, time
+import argparse, errno, glob, os, signal, sys, tempfile, threading, time
 
 def set_nocache(fd):
     """Bypass the page cache for this descriptor (macOS F_NOCACHE; Linux posix_fadvise DONTNEED)."""
@@ -36,10 +36,18 @@ def set_nocache(fd):
         pass                                             # e.g. a filesystem that does not support it
 
 def drop_cache(fd, off, n):
-    """Linux: evict just-written pages so later reads hit the device."""
+    """Linux: evict pages just written or read, so later reads hit the device."""
     if sys.platform != 'darwin' and hasattr(os, 'posix_fadvise'):
         try: os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
         except OSError: pass
+
+def sync(fd):
+    """fsync; False if the filesystem does not support it. A real I/O error is raised."""
+    try: os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS): raise
+        return False
+    return True
 
 def discover_volumes():
     """Writable mounted volumes other than the boot volume (macOS /Volumes/*, Linux /media, /mnt, /run/media).
@@ -50,10 +58,7 @@ def discover_volumes():
         for p in sorted(glob.glob(pattern)):
             name = os.path.basename(p)
             if name.startswith('.') or os.path.islink(p) or not os.path.ismount(p): continue
-            try:
-                real = os.path.realpath(p)
-            except OSError:
-                continue
+            real = os.path.realpath(p)
             if real in seen: continue
             seen.add(real)
             if not os.access(p, os.W_OK):
@@ -71,11 +76,12 @@ def scratch_path(p, force):
         if os.path.exists(p) and not force:
             raise FileExistsError(f'{p} already exists; use --force to overwrite it')
         return p
-    fd, path = tempfile.mkstemp(prefix='iotree-traffic-', suffix='.bin')
+    disk_tmp = '/var/tmp' if sys.platform != 'darwin' and os.path.isdir('/var/tmp') else None   # Linux /tmp is often tmpfs (RAM)
+    fd, path = tempfile.mkstemp(prefix='iotree-traffic-', suffix='.bin', dir=disk_tmp)
     os.close(fd)
     return path
 
-def writer(path, size, chunk, buf, fsync, stop, done):
+def writer(path, size, buf, fsync, stop, done):
     """Continuously rewrite the working set, fsync after each chunk. Writes bypass the page cache
     so the data is not left cached (otherwise the reader would never hit the device)."""
     off = 0
@@ -84,9 +90,7 @@ def writer(path, size, chunk, buf, fsync, stop, done):
     try:
         while not stop.is_set():
             f.seek(off); f.write(buf)
-            if fsync:
-                try: os.fsync(f.fileno())
-                except OSError: fsync = False
+            if fsync: fsync = sync(f.fileno())
             drop_cache(f.fileno(), off, len(buf))
             done['w'] += len(buf)
             off = (off + len(buf)) % size
@@ -103,6 +107,7 @@ def reader(path, size, chunk, buf, stop, done, verify=False):
         while not stop.is_set():
             os.lseek(fd, off, os.SEEK_SET)
             data = os.read(fd, chunk)
+            drop_cache(fd, off, len(data))
             done['r'] += len(data)
             if verify and data != buf[:len(data)]: done['bad'] += 1
             off = (off + chunk) % size
@@ -120,13 +125,12 @@ def readback(path, size, chunk, buf, fsync, stop, done, verify=False):
     try:
         while not stop.is_set():
             wf.seek(off); wf.write(buf)
-            if fsync:
-                try: os.fsync(wf.fileno())
-                except OSError: fsync = False
+            if fsync: fsync = sync(wf.fileno())
             drop_cache(wf.fileno(), off, len(buf))
             done['w'] += len(buf)
             os.lseek(rf, off, os.SEEK_SET)
             data = os.read(rf, chunk)
+            drop_cache(rf, off, len(data))
             done['r'] += len(data)
             if verify and data != buf[:len(data)]: done['bad'] += 1
             off = (off + chunk) % size
@@ -148,6 +152,7 @@ def main():
     ap.add_argument('--verify', action='store_true', help='check that read data matches what was written')
     ap.add_argument('--no-fsync', action='store_true', help='skip fsync (faster, but writes may stay in the page cache)')
     args = ap.parse_args()
+    if args.chunk < 1: ap.error('--chunk must be at least 1')
 
     targets, skipped = [], []
     if args.all:
@@ -163,8 +168,9 @@ def main():
         seen.add(key); unique.append(t)
     targets = unique
 
-    size = max(args.mb, args.chunk) * (1 << 20)
     chunk = args.chunk * (1 << 20)
+    size_mb = -(-max(args.mb, args.chunk) // args.chunk) * args.chunk   # whole chunks, so offsets stay aligned
+    size = size_mb * (1 << 20)
     buf = os.urandom(chunk)
     if args.read_back:      mode, label = 'seq', 'write+read-back'
     elif args.read_only:    mode, label = 'r',   'read-only'
@@ -176,45 +182,56 @@ def main():
     for p in skipped:
         print(f'iotree-traffic: skipping {p}: not writable by this user', file=sys.stderr)
 
-    for t in targets:
-        try:
-            path = scratch_path(t, args.force)
-        except OSError as e:
-            print(f'iotree-traffic: skipping {t}: {e}', file=sys.stderr); continue
-        try:
-            with open(path, 'wb') as f:                   # create the working set
-                set_nocache(f.fileno())
-                for off in range(0, size, chunk):
-                    f.write(buf)
-                f.flush(); os.fsync(f.fileno())
-                drop_cache(f.fileno(), 0, size)
-        except OSError as e:
-            print(f'iotree-traffic: skipping {path}: {e}', file=sys.stderr)
-            try: os.remove(path)
-            except OSError: pass
-            continue
-        done = {'w': 0, 'r': 0, 'bad': 0}
-        fsync = not args.no_fsync
-        ts = []
-        if mode == 'rw':
-            ts.append(threading.Thread(target=writer, args=(path, size, chunk, buf, fsync, stop, done), daemon=True))
-            ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
-        elif mode == 'seq':
-            ts.append(threading.Thread(target=readback, args=(path, size, chunk, buf, fsync, stop, done, args.verify), daemon=True))
-        elif mode == 'r':
-            ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
-        else:
-            ts.append(threading.Thread(target=writer, args=(path, size, chunk, buf, fsync, stop, done), daemon=True))
-        for th in ts: th.start()
-        jobs.append((t or '(system volume)', path, done, ts))
-
-    if not jobs:
-        sys.exit('iotree-traffic: no writable targets')
-    dur = 'until Ctrl-C' if args.seconds <= 0 else f'for {args.seconds:g}s'
-    print(f'iotree-traffic: {label} {dur}, {args.mb} MB per target, {len(jobs)} target(s)  (Ctrl-C to stop)')
-    for name, path, _, _ in jobs:
-        print(f'  {name}: {path}')
+    paths = []                                            # every scratch file, for cleanup
+    errors = []                                           # failed targets and threads: exit status 1
+    def thread_failed(a):
+        errors.append(a.exc_value)
+        print(f'iotree-traffic: I/O thread failed: {a.exc_value}', file=sys.stderr)
+    threading.excepthook = thread_failed
+    sigs = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+    def interrupt(*_): raise KeyboardInterrupt
+    for sig in sigs[1:]:
+        if signal.getsignal(sig) != signal.SIG_IGN: signal.signal(sig, interrupt)   # leave nohup's SIG_IGN alone
     try:
+        for t in targets:
+            try:
+                path = scratch_path(t, args.force)
+            except OSError as e:
+                errors.append(e); print(f'iotree-traffic: skipping {t}: {e}', file=sys.stderr); continue
+            paths.append(path)                                # registered before writing, so cleanup sees it
+            try:
+                with open(path, 'wb') as f:                   # create the working set
+                    set_nocache(f.fileno())
+                    for _ in range(0, size, chunk):
+                        f.write(buf)
+                    f.flush(); sync(f.fileno())
+                    drop_cache(f.fileno(), 0, size)
+            except OSError as e:
+                errors.append(e); print(f'iotree-traffic: skipping {path}: {e}', file=sys.stderr)
+                try: os.remove(path)
+                except OSError: pass
+                continue
+            done = {'w': 0, 'r': 0, 'bad': 0}
+            fsync = not args.no_fsync
+            ts = []
+            if mode == 'rw':
+                ts.append(threading.Thread(target=writer, args=(path, size, buf, fsync, stop, done), daemon=True))
+                ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
+            elif mode == 'seq':
+                ts.append(threading.Thread(target=readback, args=(path, size, chunk, buf, fsync, stop, done, args.verify), daemon=True))
+            elif mode == 'r':
+                ts.append(threading.Thread(target=reader, args=(path, size, chunk, buf, stop, done, args.verify), daemon=True))
+            else:
+                ts.append(threading.Thread(target=writer, args=(path, size, buf, fsync, stop, done), daemon=True))
+            for th in ts: th.start()
+            jobs.append((t or '(system volume)', path, done, ts))
+
+        if not jobs:
+            sys.exit('iotree-traffic: no writable targets')
+        dur = 'until Ctrl-C' if args.seconds <= 0 else f'for {args.seconds:g}s'
+        print(f'iotree-traffic: {label} {dur}, {size_mb} MB per target, {len(jobs)} target(s)  (Ctrl-C to stop)')
+        for name, path, _, _ in jobs:
+            print(f'  {name}: {path}')
         if args.seconds > 0:
             time.sleep(args.seconds)
         else:
@@ -222,16 +239,19 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        for sig in sigs: signal.signal(sig, signal.SIG_IGN)   # a second signal must not cut cleanup short
         stop.set()
         for _, _, _, ts in jobs:
             for th in ts: th.join(timeout=2)
-        for _, path, _, _ in jobs:
+        for path in paths:
             try: os.remove(path)
             except OSError: pass
-        print('iotree-traffic: done')
+        if jobs: print('iotree-traffic: done')
         for name, _, done, _ in jobs:
             extra = f', {done["bad"]} read mismatches' if args.verify else ''
             print(f'  {name}: wrote {done["w"]/2**20:.0f} MB, read {done["r"]/2**20:.0f} MB{extra}')
+    if errors or any(done['bad'] for _, _, done, _ in jobs):
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()
