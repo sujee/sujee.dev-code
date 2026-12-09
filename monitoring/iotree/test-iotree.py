@@ -8,11 +8,18 @@ against fake counters, a fake device list and a fake screen: it never takes over
 runs the same on Linux and macOS. One test also asks the real backend of this machine for its devices.
 Exit status 0 = every test passed.
 """
-import contextlib, copy, curses, json, os, plistlib, shutil, subprocess, sys, types, unittest
+import contextlib, copy, curses, errno, io, json, os, plistlib, shutil, signal, subprocess, sys, tempfile, threading, types, unittest
 from collections import deque
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+def write_file(path, data, mode='w'):
+    with open(path, mode) as f: f.write(data)
+
+def read_file(path):
+    with open(path) as f: return f.read()
+
 SCRIPT = os.path.join(HERE, 'iotree')
 
 # iotree is a command without a .py suffix, so it is executed into a module instead of imported.
@@ -21,6 +28,12 @@ iotree = types.ModuleType('iotree')
 iotree.__file__ = SCRIPT
 with open(SCRIPT, encoding='utf-8') as fh:
     exec(compile(fh.read(), SCRIPT, 'exec'), iotree.__dict__)
+
+TRAFFIC = os.path.join(HERE, 'iotree-traffic')
+traffic = types.ModuleType('iotree_traffic')
+traffic.__file__ = TRAFFIC
+with open(TRAFFIC, encoding='utf-8') as fh:
+    exec(compile(fh.read(), TRAFFIC, 'exec'), traffic.__dict__)
 
 # --- fakes ----------------------------------------------------------------------------------------------------
 
@@ -139,6 +152,8 @@ class Interval(unittest.TestCase):
             self.assertIn(f"not '{bad}'", str(raised.exception))
 
 class Glyphs(unittest.TestCase):
+    def setUp(self): self.addCleanup(iotree.set_glyphs, 0)          # the tests below change the global mode
+
     def test_every_mode_has_ramps_long_enough_for_all_levels(self):
         for name, glyphs in iotree.GLYPH_MODES:
             with self.subTest(mode=name):
@@ -542,6 +557,235 @@ class CommandLine(unittest.TestCase):
             with self.subTest(bad=bad):
                 done = self.run_iotree(bad)
                 self.assertEqual((done.returncode, f"not '{bad}'" in done.stderr), (1, True))
+
+# --- iotree: more of the application ---------------------------------------------------------------------------
+
+class MoreApp(NoTerminalTestCase):
+    def test_the_selection_stays_on_the_same_device_when_rows_above_it_disappear(self):
+        busy = {'sda': (0, 0, 0), 'sda1': (0, 0, 0), 'sdb': (0, 0, 0), 'sdb1': (3 * SECT, 0, 0)}
+        self.assertEqual(run_app('jjj', backend=FakeBackend(busy)).selected(), 'sdb1')
+        self.assertEqual(run_app('jjji', backend=FakeBackend(busy)).selected(), 'sdb1')     # sda, sda1 and sdb1's neighbours hidden
+
+    def test_the_selection_stops_at_the_first_and_last_row(self):
+        self.assertEqual(run_app('k' * 5).selected(), 'sda')
+        self.assertEqual(run_app('j' * 20).selected(), 'sdb1')
+
+    def test_a_tiny_window_does_not_crash(self):
+        for size in [(3, 20), (1, 10), (40, 12)]:
+            with self.subTest(size=size): run_app('jgsba', size=size)
+
+    def test_drawing_errors_do_not_stop_the_app(self):
+        screen = FakeScreen(size=(40, 200), fail=True)
+        with mock.patch.object(iotree, 'BACKEND', FakeBackend()), mock.patch.object(iotree, 'time', FakeClock()), \
+             mock.patch.object(sys, 'argv', ['iotree']):
+            iotree.main(screen, 1.0)
+
+    def test_every_glyph_mode_draws_a_frame(self):
+        for mode in range(4):
+            with self.subTest(mode=mode): self.assertIsNotNone(run_app('a' * mode, argv=['--graph']).device('sda'))
+
+# --- iotree-traffic ---------------------------------------------------------------------------------------------
+
+class TrafficHelpers(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='test-iotree-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_directory_gets_a_new_scratch_file_inside_it(self):
+        path = traffic.scratch_path(self.dir, False)
+        self.assertEqual(os.path.dirname(path), self.dir)
+        self.assertTrue(os.path.basename(path).startswith('iotree-traffic-'))
+
+    def test_an_existing_file_needs_force(self):
+        path = os.path.join(self.dir, 'keep.bin')
+        write_file(path, 'precious')
+        with self.assertRaises(FileExistsError): traffic.scratch_path(path, False)
+        self.assertEqual(traffic.scratch_path(path, True), path)
+        self.assertEqual(read_file(path), 'precious')              # choosing the path never touches it
+        new = os.path.join(self.dir, 'new.bin')
+        self.assertEqual(traffic.scratch_path(new, False), new)
+
+    def test_without_a_path_the_scratch_file_is_a_temporary_file(self):
+        path = traffic.scratch_path(None, False)
+        self.addCleanup(os.remove, path)
+        self.assertTrue(os.path.exists(path))
+
+    def test_fsync_reports_an_unsupported_filesystem_but_raises_real_errors(self):
+        for code in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            with self.subTest(code=code), mock.patch.object(os, 'fsync', side_effect=OSError(code, 'x')):
+                self.assertFalse(traffic.sync(0))
+        with mock.patch.object(os, 'fsync', return_value=None): self.assertTrue(traffic.sync(0))
+        with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'Input/output error')), self.assertRaises(OSError):
+            traffic.sync(0)
+
+    def test_volumes_skip_hidden_links_non_mounts_and_repeats_and_report_unwritable_ones(self):
+        found = ['/media/a', '/media/.hidden', '/media/link', '/media/plain', '/media/again', '/media/ro']
+        real = {'/media/again': '/media/a'}
+        with mock.patch.object(sys, 'platform', 'linux'), \
+             mock.patch('glob.glob', side_effect=lambda pattern: found if pattern == '/media/*' else []), \
+             mock.patch.object(os.path, 'islink', new=lambda p: p == '/media/link'), \
+             mock.patch.object(os.path, 'ismount', new=lambda p: p != '/media/plain'), \
+             mock.patch.object(os.path, 'realpath', new=lambda p: real.get(p, p)), \
+             mock.patch.object(os, 'access', new=lambda p, mode: p != '/media/ro'):
+            self.assertEqual(traffic.discover_volumes(), (['/media/a'], ['/media/ro']))
+
+    def working_set(self, chunks=2, chunk=4096):
+        path = os.path.join(self.dir, 'set.bin')
+        buf = os.urandom(chunk)
+        write_file(path, buf * chunks, 'wb')
+        return path, buf, chunk * chunks
+
+    def one_pass(self, call):
+        stop, done = threading.Event(), {'w': 0, 'r': 0, 'bad': 0}
+        with mock.patch.object(traffic.time, 'sleep', new=lambda s: stop.set()):
+            call(stop, done)
+        return done
+
+    def test_the_writer_writes_one_chunk_per_pass_and_the_reader_reads_it(self):
+        path, buf, size = self.working_set()
+        done = self.one_pass(lambda stop, done: traffic.writer(path, size, buf, True, stop, done))
+        self.assertEqual((done['w'], done['r']), (len(buf), 0))
+        done = self.one_pass(lambda stop, done: traffic.reader(path, size, len(buf), buf, stop, done, True))
+        self.assertEqual((done['r'], done['bad']), (len(buf), 0))
+
+    def test_verify_counts_data_that_differs_from_what_was_written(self):
+        path, buf, size = self.working_set()
+        with open(path, 'r+b') as f: f.write(b'\0' * 16)                 # damage the first chunk
+        done = self.one_pass(lambda stop, done: traffic.reader(path, size, len(buf), buf, stop, done, True))
+        self.assertEqual(done['bad'], 1)
+        done = self.one_pass(lambda stop, done: traffic.reader(path, size, len(buf), buf, stop, done, False))
+        self.assertEqual(done['bad'], 0)                                 # not checked without --verify
+
+    def test_read_back_writes_then_reads_the_same_chunk(self):
+        path, buf, size = self.working_set()
+        done = self.one_pass(lambda stop, done: traffic.readback(path, size, len(buf), buf, True, stop, done, True))
+        self.assertEqual((done['w'], done['r'], done['bad']), (len(buf), len(buf), 0))
+
+    def test_the_loops_close_their_files_when_they_fail(self):
+        path, buf, size = self.working_set()
+        with mock.patch.object(traffic, 'sync', side_effect=OSError(errno.EIO, 'Input/output error')), \
+             mock.patch.object(os, 'close', wraps=os.close) as closed, self.assertRaises(OSError):
+            traffic.readback(path, size, len(buf), buf, True, threading.Event(), {'w': 0, 'r': 0, 'bad': 0})
+        self.assertTrue(closed.called)
+
+class TrafficCommand(unittest.TestCase):
+    """The command itself, run as a separate process so that its signals and exit status are the real ones."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='test-iotree-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def run_traffic(self, *args, timeout=60):
+        return subprocess.run([sys.executable, TRAFFIC, *args], capture_output=True, text=True, timeout=timeout)
+
+    def test_a_short_run_cleans_up_and_exits_0(self):
+        done = self.run_traffic('0.3', '--mb', '8', '--chunk', '1', '--path', self.dir)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('8 MB per target', done.stdout)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_the_working_set_is_rounded_up_to_whole_chunks(self):
+        done = self.run_traffic('0.3', '--mb', '10', '--chunk', '4', '--verify', '--path', self.dir)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('12 MB per target', done.stdout)
+        self.assertIn('0 read mismatches', done.stdout)                 # the last chunk is whole, not cut short
+
+    def test_every_mode_runs(self):
+        for flag in ['--read-back', '--read-only', '--write-only', '--no-fsync']:
+            with self.subTest(flag=flag):
+                done = self.run_traffic('0.3', '--mb', '4', '--chunk', '1', flag, '--path', self.dir)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(os.listdir(self.dir), [])
+
+    def test_an_existing_file_is_refused_and_left_alone_without_force(self):
+        path = os.path.join(self.dir, 'keep.bin')
+        write_file(path, 'precious')
+        done = self.run_traffic('0.3', '--path', path)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('already exists', done.stderr)
+        self.assertEqual(read_file(path), 'precious')
+
+    def test_force_overwrites_an_existing_file_and_deletes_it_at_the_end(self):
+        path = os.path.join(self.dir, 'old.bin')
+        write_file(path, 'old')
+        done = self.run_traffic('0.3', '--mb', '4', '--chunk', '1', '--force', '--path', path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(os.path.exists(path))
+
+    def test_an_unusable_chunk_is_a_usage_error(self):
+        for bad in ['0', '-1']:
+            with self.subTest(bad=bad):
+                done = self.run_traffic('--chunk', bad)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn('--chunk must be at least 1', done.stderr)
+
+    def test_a_target_that_cannot_be_written_fails_the_run_but_the_others_still_run(self):
+        missing = os.path.join(self.dir, 'no-such-dir', 'x.bin')
+        done = self.run_traffic('0.3', '--mb', '4', '--chunk', '1', '--path', missing, '--path', self.dir)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('skipping', done.stderr)
+        self.assertIn('1 target(s)', done.stdout)
+
+    def test_the_same_target_twice_is_used_once(self):
+        done = self.run_traffic('0.3', '--mb', '4', '--chunk', '1', '--path', self.dir, '--path', self.dir + '/')
+        self.assertIn('1 target(s)', done.stdout)
+
+    def test_terminating_and_interrupting_remove_the_scratch_files(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                env = dict(os.environ, PYTHONUNBUFFERED='1')
+                proc = subprocess.Popen([sys.executable, TRAFFIC, '0', '--mb', '4', '--chunk', '1', '--path', self.dir],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                try:
+                    self.assertIn('target(s)', proc.stdout.readline())       # the files exist and the threads run
+                    self.assertEqual(len(os.listdir(self.dir)), 1)
+                    proc.send_signal(sig)
+                    out, err = proc.communicate(timeout=30)
+                finally:
+                    if proc.poll() is None: proc.kill()
+                self.assertEqual((proc.returncode, os.listdir(self.dir)), (0, []), err)
+                self.assertIn('iotree-traffic: done', out)
+
+class TrafficExitStatus(unittest.TestCase):
+    """main() in this process, with the signal handlers and the thread hook left alone, and the I/O replaced."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='test-iotree-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(signal, 'signal'))
+        stack.enter_context(mock.patch.object(threading, 'excepthook', threading.excepthook))
+        self.out, self.err = io.StringIO(), io.StringIO()
+        stack.enter_context(contextlib.redirect_stdout(self.out))
+        stack.enter_context(contextlib.redirect_stderr(self.err))
+
+    def run_main(self, *args, path=None):
+        with mock.patch.object(sys, 'argv', ['iotree-traffic', '0.3', '--mb', '2', '--chunk', '1', '--path', path or self.dir, *args]):
+            with self.assertRaises(SystemExit) as raised:
+                traffic.main()
+        return raised.exception.code
+
+    def test_an_io_error_in_a_thread_makes_the_status_1_and_is_reported(self):
+        def failing(*args): raise OSError(errno.EIO, 'Input/output error')
+        with mock.patch.object(traffic, 'writer', failing):
+            self.assertEqual(self.run_main('--write-only'), 1)
+        self.assertIn('I/O thread failed: [Errno 5] Input/output error', self.err.getvalue())
+        self.assertEqual(os.listdir(self.dir), [])                       # and the scratch file is still removed
+
+    def test_read_mismatches_make_the_status_1(self):
+        def corrupt(path, size, chunk, buf, stop, done, verify=False): done['bad'] += 1
+        with mock.patch.object(traffic, 'reader', corrupt):
+            self.assertEqual(self.run_main('--read-only', '--verify'), 1)
+        self.assertIn('1 read mismatches', self.out.getvalue())
+
+    def test_a_clean_run_does_not_exit_with_a_status(self):
+        with mock.patch.object(sys, 'argv', ['iotree-traffic', '0.3', '--mb', '2', '--chunk', '1', '--path', self.dir]):
+            traffic.main()                                                # returns normally: status 0
+        self.assertIn('iotree-traffic: done', self.out.getvalue())
+
+    def test_no_usable_target_is_an_error(self):
+        self.assertEqual(self.run_main(path=os.path.join(self.dir, 'missing', 'x.bin')), 'iotree-traffic: no writable targets')
 
 if __name__ == '__main__':
     unittest.main()

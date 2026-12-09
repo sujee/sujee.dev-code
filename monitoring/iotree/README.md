@@ -48,7 +48,7 @@ See `./iotree-traffic --help` for more options.
 
 ## Tests
 
-`test-iotree.py` checks the rate calculations, the device tree of both platforms, the meters and graphs, and the keys. It uses fake devices and a fake screen, so it never takes over your terminal and runs the same on Linux and macOS. It takes under a second.
+`test-iotree.py` checks `iotree` (the rate calculations, the device tree of both platforms, the meters and graphs, and the keys) and `iotree-traffic` (scratch files, cleanup on Ctrl-C and `kill`, exit status). It uses fake devices and a fake screen, so it never takes over your terminal and runs the same on Linux and macOS. It takes about five seconds, mostly for the traffic runs.
 
 ```bash
 ./test-iotree.py
